@@ -3,6 +3,7 @@ __pycache__/
 
 # Data files: raw GEO downloads and generated tables (regenerate with the phase scripts)
 *.soft
+*.xls
 *.tsv
 *.tsv.gz
 *.csv
