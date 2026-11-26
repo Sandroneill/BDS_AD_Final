@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+
+# Data files: raw GEO downloads and generated tables (regenerate with the phase scripts)
+*.soft
+*.tsv
+*.tsv.gz
+*.csv
+*.txt
+!requirements.txt
