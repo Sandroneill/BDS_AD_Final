@@ -2,7 +2,17 @@
 
 Makes a volcano plot and two heatmaps of the metabolic genes.
 Needs the outputs of QC_Cleanup.py and DifferentialExpression.py.
-Saves everything to results/phase5/.
+
+Inputs:
+    results/phase2/sample_qc.csv
+    results/phase3/de_base_all_genes.csv
+    results/phase3/de_neuron_adj_all_genes.csv
+    results/phase3/vst_counts.tsv.gz
+Outputs (results/phase5/):
+    figures/01_volcano_metabolic.png
+    figures/02_heatmap_metabolic.png
+    figures/02b_heatmap_metabolic_neuron_adjusted.png
+    heatmap_genes.csv
 """
 from pathlib import Path
 
