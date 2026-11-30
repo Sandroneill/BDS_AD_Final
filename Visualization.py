@@ -5,7 +5,7 @@ Needs the outputs of QC_Cleanup.py and DifferentialExpression.py.
 
 Inputs:
     results/phase3/sample_qc.csv  (final sample QC: Phase 2 library size + Phase 3 expression checks)
-    results/phase3/de_base_all_genes.csv
+    results/phase3/de_all_genes.csv
     results/phase3/vst_counts.tsv.gz
 Outputs (results/phase5/):
     figures/01_volcano_metabolic.png
@@ -25,23 +25,22 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
 import plot_style as ps
-from DifferentialExpression import ALPHA, SET_COLORS
+from DifferentialExpression import ALPHA, LFC_THRESHOLD, SET_COLORS
 
 DATA_DIR = Path(__file__).resolve().parent
 P3_DIR = DATA_DIR / "results" / "phase3"
 OUT_DIR = DATA_DIR / "results" / "phase5"
 FIG_DIR = OUT_DIR / "figures"
 
-MODELS = {"base": "Base model (~ age + sex + cohort + group)"}
 # if a gene is in more than one set, color it by the first set in this list
 SET_PRIORITY = ["KEGG_OXPHOS", "KEGG_Glycolysis", "MitoCarta3.0"]
-N_LABELS = 8          # genes labeled on each volcano panel
+N_LABELS = 8          # genes labeled on the volcano plot
 N_HEATMAP_GENES = 40  # genes shown in the heatmap
 Z_CLIP = 2.5          # color scale limit for the z-scores
 
 
-def load_de(name):
-    res = pd.read_csv(P3_DIR / f"de_{name}_all_genes.csv", index_col="GeneID")
+def load_de():
+    res = pd.read_csv(P3_DIR / "de_all_genes.csv", index_col="GeneID")
     res["primary_set"] = None
     for s in reversed(SET_PRIORITY):  # go in reverse so the first set in the list wins
         res.loc[res[f"in_{s}"], "primary_set"] = s
@@ -49,41 +48,42 @@ def load_de(name):
 
 
 # volcano plot
-def fig_volcano(results):
-    fig, axes = plt.subplots(1, len(results), figsize=(5.5 * len(results), ps.DOUBLE_COL[1]),
-                             sharex=True, sharey=True, squeeze=False)
-    axes = axes[0]
-    ymax = max((-np.log10(r["padj"].dropna().clip(lower=1e-300))).max() for r in results.values())
-    for ax, (name, res) in zip(axes, results.items()):
-        res = res.dropna(subset=["padj"])
-        x, y = res["log2FC_shrunk"], -np.log10(res["padj"].clip(lower=1e-300))
-        other = res["primary_set"].isna()
-        ax.scatter(x[other], y[other], s=2, color=ps.INK_MUTED, alpha=0.25, linewidths=0, rasterized=True)
-        for s in reversed(SET_PRIORITY):  # draw MitoCarta first so the smaller sets show on top
-            m = res["primary_set"] == s
-            ax.scatter(x[m], y[m], s=7, color=SET_COLORS[s], alpha=0.8, linewidths=0)
-        ax.axhline(-np.log10(ALPHA), color=ps.INK_SECONDARY, ls="--", lw=0.8)
-        ax.axvline(0, color=ps.AXIS, lw=0.8)
+def fig_volcano(res):
+    fig, ax = plt.subplots(figsize=(5.5, ps.DOUBLE_COL[1]))
+    res = res.dropna(subset=["padj"])
+    # unshrunk log2FC: the value the 1.5-fold cutoff is applied to, so the cutoff lines match
+    x, y = res["log2FoldChange"], -np.log10(res["padj"].clip(lower=1e-300))
+    ymax = y.max()
+    other = res["primary_set"].isna()
+    ax.scatter(x[other], y[other], s=2, color=ps.INK_MUTED, alpha=0.25, linewidths=0, rasterized=True)
+    for s in reversed(SET_PRIORITY):  # draw MitoCarta first so the smaller sets show on top
+        m = res["primary_set"] == s
+        ax.scatter(x[m], y[m], s=7, color=SET_COLORS[s], alpha=0.8, linewidths=0)
+    ax.axhline(-np.log10(ALPHA), color=ps.INK_SECONDARY, ls="--", lw=0.8)
+    for t in (-LFC_THRESHOLD, LFC_THRESHOLD):
+        ax.axvline(t, color=ps.INK_SECONDARY, ls="--", lw=0.8)
+    ax.axvline(0, color=ps.AXIS, lw=0.8)
 
-        metab = res[~other]
-        sig = metab["padj"] < ALPHA
-        n_down = (sig & (metab["log2FoldChange"] < 0)).sum()
-        n_up = (sig & (metab["log2FoldChange"] > 0)).sum()
-        ax.set_title(f"{MODELS[name]}\nMetabolic genes FDR < {ALPHA}: {n_down} down, {n_up} up in AD")
-        # label the top genes on the left side so the labels don't overlap
-        top = metab.nsmallest(N_LABELS, "padj")
-        for i, (gid, row) in enumerate(top.iterrows()):
-            ax.annotate(row["Symbol"], (row["log2FC_shrunk"], -np.log10(row["padj"])),
-                        xytext=(-1.25, ymax * (0.95 - 0.055 * i)), textcoords="data", fontsize=6.5, color=ps.INK,
-                        ha="right", va="center",
-                        arrowprops=dict(arrowstyle="-", color=ps.INK_MUTED, lw=0.5, shrinkA=1, shrinkB=2))
-        ax.set_xlabel("Expression (shrunken log2 fold change, AD / Control)")
-        ax.set_ylim(0, ymax * 1.08)
-    axes[0].set_ylabel("Significance (−log10 adjusted p-value)")
+    metab = res[~other]
+    sig = metab["significant"]  # FDR < ALPHA and |log2FC| >= LFC_THRESHOLD (set in Phase 3)
+    n_down = (sig & (metab["log2FoldChange"] < 0)).sum()
+    n_up = (sig & (metab["log2FoldChange"] > 0)).sum()
+    ax.set_title(f"Significant metabolic genes (FDR < {ALPHA}, |log2FC| ≥ {LFC_THRESHOLD:.2f}): "
+                 f"{n_down} down, {n_up} up in AD", fontsize=9)
+    # label the top significant genes on the left side so the labels don't overlap
+    top = metab[sig].nsmallest(N_LABELS, "padj")
+    for i, (gid, row) in enumerate(top.iterrows()):
+        ax.annotate(row["Symbol"], (row["log2FoldChange"], -np.log10(row["padj"])),
+                    xytext=(-1.25, ymax * (0.95 - 0.055 * i)), textcoords="data", fontsize=6.5, color=ps.INK,
+                    ha="right", va="center",
+                    arrowprops=dict(arrowstyle="-", color=ps.INK_MUTED, lw=0.5, shrinkA=1, shrinkB=2))
+    ax.set_xlabel("Expression (log2 fold change, AD / Control)")
+    ax.set_ylim(0, ymax * 1.08)
+    ax.set_ylabel("Significance (−log10 adjusted p-value)")
 
     handles = [Line2D([], [], marker="o", ls="", color=SET_COLORS[s], label=s) for s in SET_PRIORITY]
     handles += [Line2D([], [], marker="o", ls="", color=ps.INK_MUTED, alpha=0.5, label="Other genes"),
-                Line2D([], [], ls="--", color=ps.INK_SECONDARY, lw=0.8, label=f"FDR = {ALPHA}")]
+                Line2D([], [], ls="--", color=ps.INK_SECONDARY, lw=0.8, label=f"FDR = {ALPHA}, |log2FC| = {LFC_THRESHOLD:.2f}")]
     fig.legend(handles=handles, loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.12))
     fig.suptitle("Differential expression, AD vs Control: metabolic genes highlighted", fontweight="bold")
     fig.tight_layout()
@@ -93,14 +93,14 @@ def fig_volcano(results):
 
 # heatmaps
 def select_heatmap_genes(res):
-    """Most significant metabolic genes in the base model."""
-    metab = res[res["primary_set"].notna() & (res["padj"] < ALPHA)]
+    """Most significant metabolic genes (significant = FDR < ALPHA and |log2FC| >= LFC_THRESHOLD)."""
+    metab = res[res["primary_set"].notna() & res["significant"]]
     top = metab.nsmallest(N_HEATMAP_GENES, "padj")
     return top.sort_values("log2FoldChange")  # biggest decrease in AD at the top
 
 
 def remove_covariates(vst, qc):
-    """Remove the age, sex and cohort effects from the expression values (the base-model covariates).
+    """Remove the age, sex and cohort effects from the expression values (the DE model's covariates).
 
     Only used for the second heatmap. The AD vs control difference is kept.
     """
@@ -172,7 +172,7 @@ def fig_heatmap(vst, qc, genes, filename, value_label, subtitle):
     handles = [Patch(color=SET_COLORS[s], label=s) for s in present]
     handles += [Patch(color=ps.GROUP_COLORS[g], label=g) for g in ["Control", "AD"]]
     fig.legend(handles=handles, loc="lower center", ncol=len(handles), bbox_to_anchor=(0.5, 0.0))
-    fig.suptitle(f"Top {len(genes)} metabolic genes (base model, FDR < {ALPHA})\n{subtitle}",
+    fig.suptitle(f"Top {len(genes)} metabolic genes (FDR < {ALPHA}, |log2FC| ≥ {LFC_THRESHOLD:.2f})\n{subtitle}",
                  fontweight="bold")
     fig.subplots_adjust(bottom=0.1, top=0.91)
     fig.savefig(FIG_DIR / filename)
@@ -183,14 +183,14 @@ def main():
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     ps.apply()
 
-    results = {name: load_de(name) for name in MODELS}
+    res = load_de()
     qc = pd.read_csv(P3_DIR / "sample_qc.csv", index_col="sample")
     qc = qc[~qc["excluded"]]
     vst = pd.read_csv(P3_DIR / "vst_counts.tsv.gz", sep="\t", index_col="GeneID")
 
-    fig_volcano(results)
+    fig_volcano(res)
 
-    genes = select_heatmap_genes(results["base"])
+    genes = select_heatmap_genes(res)
     fig_heatmap(vst, qc, genes, "02_heatmap_metabolic.png", "Expression z-score (VST)",
                 "VST expression; samples sorted by mean z-score within group")
     fig_heatmap(remove_covariates(vst, qc), qc, genes, "02b_heatmap_metabolic_covariate_adjusted.png",

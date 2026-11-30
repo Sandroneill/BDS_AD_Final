@@ -3,15 +3,15 @@
 Runs two complementary gene-set analyses across the Phase 0 metabolic libraries
 (MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis):
   1. Ranked Gene-Set Enrichment Analysis (GSEA / prerank) ranked by the DESeq2 Wald statistic
-     (`stat`) from the `base` model (~ age + sex + cohort + group).
-  2. Per-sample pathway scoring (ssGSEA-style rank enrichment on VST expression from the `base`
-     model), testing AD vs. Control differences (Mann-Whitney U) and correlation with Braak stage.
+     (`stat`) from Phase 3 (design ~ age + sex + cohort + group).
+  2. Per-sample pathway scoring (ssGSEA-style rank enrichment on Phase 3's VST expression),
+     testing AD vs. Control differences (Mann-Whitney U) and correlation with Braak stage.
   3. Sensitivity analysis: leave-one-study-out style comparison of per-sample pathway score shifts
      in the `new` vs. `also_GSE95587` sub-cohorts.
 
 Inputs:
     results/phase3/sample_qc.csv  (final sample QC: Phase 2 library size + Phase 3 expression checks)
-    results/phase3/{de_base_all_genes.csv, vst_counts.tsv.gz}
+    results/phase3/{de_all_genes.csv, vst_counts.tsv.gz}
     gene_sets/metabolic_gene_sets.tsv  (built by GeneSets.py if missing)
 
 Outputs (results/phase4/):
@@ -43,7 +43,6 @@ FIG_DIR = OUT_DIR / "figures"
 
 N_PERM = 2000
 SEED = 0
-MODELS = ["base"]  # Phase 3 DE models to run GSEA on
 SET_COLORS = {
     "MitoCarta3.0": "#1baf7a",
     "KEGG_OXPHOS": "#6250d6",
@@ -127,25 +126,20 @@ def compute_ssgsea_scores(vst: pd.DataFrame, sets: dict[str, list[int]], alpha: 
 
 
 def fig_gsea_running(curves: dict, gsea_df: pd.DataFrame):
-    models = MODELS
     set_names = list(SET_COLORS.keys())
-    fig, axes = plt.subplots(len(models), len(set_names), figsize=(4.2 * len(set_names), 3.3 * len(models)),
-                             sharey="row", squeeze=False)
-    for r, model in enumerate(models):
-        for c, s in enumerate(set_names):
-            ax = axes[r, c]
-            info = curves[(model, s)]
-            row = gsea_df[(gsea_df["model"] == model) & (gsea_df["gene_set"] == s)].iloc[0]
-            run_es = info["running_es"]
-            ax.plot(np.arange(len(run_es)), run_es, color=SET_COLORS[s], lw=1.8)
-            ax.axhline(0, color=ps.AXIS, lw=0.8)
-            for h in info["hit_idx"]:
-                ax.axvline(h, ymin=0.0, ymax=0.08, color=ps.INK, alpha=0.25, lw=0.4)
-            ax.set_title(f"{s} ({model})\nNES={row['NES']:.2f}, q={row['q_value_BH']:.2g}", fontsize=8.5)
-            if c == 0:
-                ax.set_ylabel("Running Enrichment Score")
-            if r == len(models) - 1:
-                ax.set_xlabel("Gene rank (DESeq2 Wald stat)")
+    fig, axes = plt.subplots(1, len(set_names), figsize=(4.2 * len(set_names), 3.3), sharey=True)
+    for c, (ax, s) in enumerate(zip(axes, set_names)):
+        info = curves[s]
+        row = gsea_df.set_index("gene_set").loc[s]
+        run_es = info["running_es"]
+        ax.plot(np.arange(len(run_es)), run_es, color=SET_COLORS[s], lw=1.8)
+        ax.axhline(0, color=ps.AXIS, lw=0.8)
+        for h in info["hit_idx"]:
+            ax.axvline(h, ymin=0.0, ymax=0.08, color=ps.INK, alpha=0.25, lw=0.4)
+        ax.set_title(f"{s}\nNES={row['NES']:.2f}, q={row['q_value_BH']:.2g}", fontsize=8.5)
+        if c == 0:
+            ax.set_ylabel("Running Enrichment Score")
+        ax.set_xlabel("Gene rank (DESeq2 Wald stat)")
     fig.suptitle("Preranked GSEA running enrichment across metabolic gene sets", fontweight="bold")
     fig.tight_layout()
     fig.savefig(FIG_DIR / "01_gsea_enrichment_curves.png")
@@ -155,28 +149,19 @@ def fig_gsea_running(curves: dict, gsea_df: pd.DataFrame):
 def fig_nes_dotplot(gsea_df: pd.DataFrame):
     fig, ax = plt.subplots(figsize=(6.5, 3.8))
     y_map = {s: i for i, s in enumerate(SET_COLORS.keys())}
-    offsets = {"base": 0.0}
-    markers = {"base": "o"}
-    for model in MODELS:
-        sub = gsea_df[gsea_df["model"] == model]
-        ys = [y_map[s] + offsets[model] for s in sub["gene_set"]]
-        sizes = np.clip(-np.log10(sub["q_value_BH"].clip(lower=1e-6)) * 45, 35, 220)
-        ax.scatter(
-            sub["NES"],
-            ys,
-            s=sizes,
-            c=[SET_COLORS[s] for s in sub["gene_set"]],
-            marker=markers[model],
-            edgecolors=ps.INK,
-            linewidths=0.8,
-            label=f"{model} model",
-        )
+    sizes = np.clip(-np.log10(gsea_df["q_value_BH"].clip(lower=1e-6)) * 45, 35, 220)
+    ax.scatter(
+        gsea_df["NES"],
+        [y_map[s] for s in gsea_df["gene_set"]],
+        s=sizes,
+        c=[SET_COLORS[s] for s in gsea_df["gene_set"]],
+        edgecolors=ps.INK,
+        linewidths=0.8,
+    )
     ax.axvline(0, color=ps.INK_MUTED, ls="--", lw=1)
     ax.set_yticks(list(y_map.values()), list(y_map.keys()))
     ax.set_xlabel("Normalized Enrichment Score (NES; AD vs Control)")
-    ax.set_title("Pathway NES (base model; marker size = −log10 q)")
-    if len(MODELS) > 1:  # a legend is only needed to tell models apart
-        ax.legend(loc="best", fontsize=8)
+    ax.set_title("Pathway NES (marker size = −log10 q)")
     fig.tight_layout()
     fig.savefig(FIG_DIR / "02_pathway_nes_dotplot.png")
     plt.close(fig)
@@ -222,20 +207,18 @@ def main():
     # 1. Ranked GSEA on DESeq2 Wald statistics (`stat`)
     gsea_rows = []
     curves = {}
-    for model in MODELS:
-        de = pd.read_csv(P3_DIR / f"de_{model}_all_genes.csv", index_col="GeneID")
-        ranked = de["stat"].dropna()
-        for set_name, ids in sets.items():
-            res = run_prerank_gsea(ranked, ids, n_perm=N_PERM, seed=SEED)
-            curves[(model, set_name)] = res
-            gsea_rows.append({
-                "model": model,
-                "gene_set": set_name,
-                "genes_in_set": res["genes_in_set"],
-                "ES": round(res["ES"], 4),
-                "NES": round(res["NES"], 4),
-                "p_value": res["p_value"],
-            })
+    de = pd.read_csv(P3_DIR / "de_all_genes.csv", index_col="GeneID")
+    ranked = de["stat"].dropna()
+    for set_name, ids in sets.items():
+        res = run_prerank_gsea(ranked, ids, n_perm=N_PERM, seed=SEED)
+        curves[set_name] = res
+        gsea_rows.append({
+            "gene_set": set_name,
+            "genes_in_set": res["genes_in_set"],
+            "ES": round(res["ES"], 4),
+            "NES": round(res["NES"], 4),
+            "p_value": res["p_value"],
+        })
 
     gsea_df = pd.DataFrame(gsea_rows)
     gsea_df["q_value_BH"] = multipletests(gsea_df["p_value"], method="fdr_bh")[1]

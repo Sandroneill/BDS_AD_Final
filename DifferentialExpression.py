@@ -7,15 +7,16 @@ Part A - sample outlier checks on DESeq2-normalized data, BEFORE the DE model is
        is excluded on its own (sex swap or mixed/contaminated sample).
     2. PCA outliers: blind VST (design-free variance-stabilizing transform), top variable genes;
        a sample with |robust z| > PCA_Z_CUTOFF on PC1 or PC2 is excluded.
-    Hierarchical clustering of the blind VST (dendrogram, sample correlation heatmap) is shown as a
-    visual check only; it does not flag or exclude samples.
 
 Part B - differential expression on the remaining samples. DESeq2 models RAW counts (negative
-binomial GLM with its own size-factor normalization). One model, AD vs Control (reference):
-    base        ~ age + sex + cohort + group
+binomial GLM with its own size-factor normalization). AD vs Control (reference), design:
+    ~ age + sex + cohort + group
 "age" and "sex" are the Phase 2 confounder candidates; "cohort" = subject also sequenced in
 GSE95587 (within-study batch proxy). Age is z-scored.
 Cell-type composition (e.g. neuronal loss) is not adjusted for (team decision); state it as a limitation.
+A gene is `significant` if padj < ALPHA (Wald test of log2FC = 0, BH-adjusted) AND |log2FC| >= LFC_THRESHOLD
+(1.5-fold; applied as a filter after testing, on the unshrunk log2FC). The Wald statistic (`stat`), which
+Phase 4 ranks genes by, is unaffected by the cutoff.
 Note: genes were filtered in Phase 2 on the samples kept there; they are not refiltered here.
 
 Part C - descriptive PCA on the model's VST: PCs explaining > MIN_PC_VARIANCE_PCT of the
@@ -29,9 +30,9 @@ Inputs:
 Outputs (results/phase3/):
     sample_qc.csv                    Phase 2 sample table + Phase 3 QC metrics/flags; `excluded` = final status
     exclusions.csv                   samples excluded in Phase 3 and why
-    de_<model>_all_genes.csv         full transcriptome results
-    de_<model>_metabolic_genes.csv   genes in any metabolic gene set
-    vst_counts.tsv.gz                variance-stabilized expression (base design), for Phase 4 per-sample scoring
+    de_all_genes.csv                 full transcriptome results
+    de_metabolic_genes.csv           genes in any metabolic gene set
+    vst_counts.tsv.gz                variance-stabilized expression (model design), for Phase 4 per-sample scoring
     pca_scores.csv                   PC scores per sample (VST, kept PCs)
     pc_covariate_r2.csv              R^2 of each covariate on each kept PC
     de_summary.csv, de_summary.txt
@@ -45,12 +46,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 from pydeseq2.dds import DeseqDataSet
 from pydeseq2.default_inference import DefaultInference
 from pydeseq2.ds import DeseqStats
-from scipy.cluster import hierarchy
-from scipy.spatial.distance import squareform
 from sklearn.decomposition import PCA
 
 import GeneSets
@@ -75,10 +73,9 @@ SEED = 0
 
 # ---- DE parameters ----
 ALPHA = 0.05   # FDR (Benjamini-Hochberg adjusted p) cutoff
+LFC_THRESHOLD = float(np.log2(1.5))  # 0.585: significant genes must also change at least 1.5-fold
 N_CPUS = 8
-MODELS = {
-    "base": "~ age_z + sex + cohort + group",
-}
+DESIGN = "~ age_z + sex + cohort + group"
 CONTRAST = ["group", "AD", "Control"]
 SHRINK_COEFF = "group[T.AD]"
 SET_COLORS = {"MitoCarta3.0": "#1baf7a", "KEGG_OXPHOS": "#6250d6", "KEGG_Glycolysis": "#e87ba4"}
@@ -190,19 +187,13 @@ def sex_check(log_norm, annot, qc):
 
 
 def flag_outliers(vst, qc):
-    """PCA outlier flags on the blind VST, plus the sample clustering used for the (visual-only) figures.
-
-    Returns (qc with flags, PCA scores, % var, correlation matrix, linkage).
-    """
+    """PCA outlier flags on the blind VST. Returns (qc with flags, PCA scores, % var)."""
     qc = qc.copy()
     pcs, var = run_pca(vst, n_pcs=2)
     qc["PC1_robust_z"] = robust_z(pcs["PC1"])
     qc["PC2_robust_z"] = robust_z(pcs["PC2"])
     qc["flag_pca"] = (qc[["PC1_robust_z", "PC2_robust_z"]].abs() > PCA_Z_CUTOFF).any(axis=1)
-
-    corr = np.corrcoef(vst.T.values)
-    link = hierarchy.linkage(squareform(1 - corr, checks=False), method="average")
-    return qc, pcs, var, pd.DataFrame(corr, index=qc.index, columns=qc.index), link
+    return qc, pcs, var
 
 
 def exclusion_reasons(qc):
@@ -256,37 +247,6 @@ def fig_pca_outliers(pcs, var, qc):
     save(fig, "02_pca_outliers.png")
 
 
-def fig_dendrogram(link, qc):
-    fig, (ax, bar) = plt.subplots(2, 1, figsize=(ps.DOUBLE_COL[0], 4.5), height_ratios=[12, 1], sharex=True)
-    with plt.rc_context({"lines.linewidth": 0.6}):
-        dn = hierarchy.dendrogram(link, ax=ax, no_labels=True, color_threshold=0, above_threshold_color=ps.INK_SECONDARY)
-    ax.grid(False)
-    ax.set_ylabel("1 - Pearson r")
-    order = qc.index[dn["leaves"]]
-    xs = 5 + 10 * np.arange(len(order))  # scipy places leaves at 5, 15, 25, ...
-    bar.bar(xs, 1, width=10, color=[ps.GROUP_COLORS[g] for g in qc.loc[order, "group"]], linewidth=0)
-    bar.set_yticks([])
-    bar.grid(False)
-    bar.spines[:].set_visible(False)
-    ax.legend(handles=legend_handles(ps.GROUP_COLORS), loc="upper right")
-    ax.set_title("Hierarchical clustering of blind VST (average linkage, 1 - Pearson r)")
-    save(fig, "03_dendrogram.png")
-
-
-def fig_correlation_heatmap(corr, link, qc):
-    colors = qc["group"].map(ps.GROUP_COLORS).astype(str).rename("Group")
-    g = sns.clustermap(corr, row_linkage=link, col_linkage=link, cmap=ps.SEQUENTIAL_CMAP,
-                       row_colors=colors, col_colors=colors, xticklabels=False, yticklabels=False,
-                       figsize=(7, 7), cbar_kws={"label": "Pearson r"}, dendrogram_ratio=0.12)
-    g.ax_heatmap.set_xlabel("")
-    g.ax_heatmap.set_ylabel("")
-    g.figure.suptitle("Sample-sample correlation (blind VST, expressed genes)", y=1.01, fontweight="bold")
-    g.ax_col_dendrogram.legend(handles=legend_handles(ps.GROUP_COLORS), loc="upper left", ncol=2,
-                               bbox_to_anchor=(1.0, 1.0))
-    g.savefig(FIG_DIR / "04_sample_correlation.png")
-    plt.close(g.figure)
-
-
 # ---------------------------------------------------------------- Part B: differential expression
 def model_metadata(qc):
     return pd.DataFrame({
@@ -297,13 +257,14 @@ def model_metadata(qc):
     }, index=qc.index)
 
 
-def run_model(name, design, counts, meta, inference):
-    print(f"\n=== Model {name}: {design}")
-    dds = DeseqDataSet(counts=counts, metadata=meta, design=design, refit_cooks=True, inference=inference, quiet=True)
+def run_model(counts, meta, inference):
+    print(f"\n=== DE model: {DESIGN}")
+    dds = DeseqDataSet(counts=counts, metadata=meta, design=DESIGN, refit_cooks=True, inference=inference, quiet=True)
     dds.deseq2()
     ds = DeseqStats(dds, contrast=CONTRAST, alpha=ALPHA, inference=inference, quiet=True)
     ds.summary()
     res = ds.results_df.copy()
+    res["significant"] = (res["padj"] < ALPHA) & (res["log2FoldChange"].abs() >= LFC_THRESHOLD)
     ds.lfc_shrink(coeff=SHRINK_COEFF)  # apeGLM-style shrinkage; replaces log2FoldChange in ds.results_df
     res["log2FC_shrunk"] = ds.results_df["log2FoldChange"]
     return dds, res
@@ -320,12 +281,12 @@ def annotate(res, annot, sets):
     return res
 
 
-def summarize(name, res, sets):
+def summarize(res, sets):
     rows = []
     for label, mask in [("All genes", np.ones(len(res), bool))] + [(s, res[f"in_{s}"].values) for s in sets]:
         r = res[mask]
-        sig = r["padj"] < ALPHA
-        rows.append(dict(model=name, gene_set=label, genes_tested=len(r), significant=int(sig.sum()),
+        sig = r["significant"]
+        rows.append(dict(gene_set=label, genes_tested=len(r), significant=int(sig.sum()),
                          pct_significant=round(100 * sig.mean(), 1),
                          up_in_AD=int((sig & (r["log2FoldChange"] > 0)).sum()),
                          down_in_AD=int((sig & (r["log2FoldChange"] < 0)).sum()),
@@ -333,73 +294,43 @@ def summarize(name, res, sets):
     return rows
 
 
-def fig_dispersion(dds, name):
+def fig_ma(res):
     fig, ax = plt.subplots(figsize=ps.SINGLE_COL)
-    mean = dds.var["_normed_means"].to_numpy()
-    ok = mean > 0
-    ax.scatter(mean[ok], dds.var["genewise_dispersions"].to_numpy()[ok], s=2, color=ps.INK_MUTED, alpha=0.4, linewidths=0,
-               label="Gene-wise estimate")
-    ax.scatter(mean[ok], dds.var["dispersions"].to_numpy()[ok], s=2, color=ps.GROUP_COLORS["Control"], alpha=0.4,
-               linewidths=0, label="Final (shrunk) estimate")
-    order = np.argsort(mean[ok])
-    ax.plot(mean[ok][order], dds.var["fitted_dispersions"].to_numpy()[ok][order], color=ps.GROUP_COLORS["AD"], lw=2,
-            label="Fitted trend")
-    ax.set_xscale("log")
-    ax.set_yscale("log")
-    ax.set_xlabel("Mean of normalized counts")
-    ax.set_ylabel("Dispersion")
-    ax.set_title(f"Dispersion estimates ({name} model)")
-    ax.legend(markerscale=4, loc="lower left")
-    save(fig, f"07_dispersion_{name}.png")
-
-
-def fig_pvalue_hist(res, name, sets):
-    fig, axes = plt.subplots(1, 1 + len(sets), figsize=(4 * (1 + len(sets)), 3.4))
-    panels = [("All genes", res["pvalue"])] + [(s, res.loc[res[f"in_{s}"], "pvalue"]) for s in sets]
-    for ax, (title, p) in zip(axes, panels):
-        p = p.dropna()
-        ax.hist(p, bins=np.linspace(0, 1, 21), color=ps.GROUP_COLORS["Control"], edgecolor=ps.SURFACE, linewidth=1)
-        ax.axhline(len(p) / 20, color=ps.INK_MUTED, ls="--", lw=1)  # expected height if every null were true
-        ax.set_title(f"{title} (n={len(p)})")
-        ax.set_xlabel("Raw p-value")
-    axes[0].set_ylabel("Genes")
-    fig.suptitle(f"P-value histograms ({name} model); dashed = uniform (no signal)", fontweight="bold")
-    fig.tight_layout()
-    save(fig, f"08_pvalue_hist_{name}.png")
-
-
-def fig_ma(res, name):
-    fig, ax = plt.subplots(figsize=ps.SINGLE_COL)
-    sig = res["padj"] < ALPHA
+    sig = res["significant"]
     ax.scatter(res.loc[~sig, "baseMean"], res.loc[~sig, "log2FC_shrunk"], s=2, color=ps.INK_MUTED, alpha=0.4,
                linewidths=0, label="Not significant")
     for direction, color in [(1, ps.GROUP_COLORS["AD"]), (-1, ps.GROUP_COLORS["Control"])]:
         m = sig & (np.sign(res["log2FoldChange"]) == direction)
         ax.scatter(res.loc[m, "baseMean"], res.loc[m, "log2FC_shrunk"], s=3, color=color, alpha=0.6, linewidths=0,
-                   label=f"{'Up' if direction > 0 else 'Down'} in AD (FDR < {ALPHA}): {m.sum()}")
+                   label=f"{'Up' if direction > 0 else 'Down'} in AD (FDR < {ALPHA}, |log2FC| ≥ {LFC_THRESHOLD:.2f}): {m.sum()}")
     ax.axhline(0, color=ps.AXIS, lw=1)
     ax.set_xscale("log")
     ax.set_xlabel("Mean of normalized counts")
     ax.set_ylabel("Shrunken log2 fold change (AD / Control)")
-    ax.set_title(f"MA plot ({name} model)")
+    ax.set_title("MA plot")
     ax.legend(markerscale=4, loc="upper right", fontsize=7)
-    save(fig, f"09_ma_{name}.png")
+    save(fig, "04_ma.png")
 
 
-def fig_volcano(res, name):
-    """All genes: shrunken log2 fold change vs -log10 adjusted p. Labels the most significant up/down genes."""
+def fig_volcano(res):
+    """All genes: log2 fold change vs -log10 adjusted p. Labels the most significant up/down genes.
+
+    Uses the unshrunk log2FC, the value the 1.5-fold cutoff is applied to, so the cutoff lines match.
+    """
     res = res.dropna(subset=["padj"])
-    x = res["log2FC_shrunk"]
+    x = res["log2FoldChange"]
     y = -np.log10(res["padj"].clip(lower=1e-300))
-    sig = res["padj"] < ALPHA
+    sig = res["significant"]
     fig, ax = plt.subplots(figsize=(6, 5))
     ax.scatter(x[~sig], y[~sig], s=3, color=ps.INK_MUTED, alpha=0.35, linewidths=0, rasterized=True,
                label="Not significant")
     for direction, color, word in [(1, ps.GROUP_COLORS["AD"], "Up"), (-1, ps.GROUP_COLORS["Control"], "Down")]:
         m = sig & (np.sign(res["log2FoldChange"]) == direction)
         ax.scatter(x[m], y[m], s=4, color=color, alpha=0.6, linewidths=0, rasterized=True,
-                   label=f"{word} in AD (FDR < {ALPHA}): {m.sum()}")
+                   label=f"{word} in AD: {m.sum()}")
     ax.axhline(-np.log10(ALPHA), color=ps.INK_SECONDARY, ls="--", lw=0.8)
+    for t in (-LFC_THRESHOLD, LFC_THRESHOLD):
+        ax.axvline(t, color=ps.INK_SECONDARY, ls="--", lw=0.8)
     ax.axvline(0, color=ps.AXIS, lw=0.8)
 
     # label the most significant genes in each direction, in a column at that side of the plot
@@ -408,17 +339,19 @@ def fig_volcano(res, name):
     for direction in (1, -1):
         top = res[sig & (np.sign(res["log2FoldChange"]) == direction)].nsmallest(N_VOLCANO_LABELS, "padj")
         for i, (_, row) in enumerate(top.iterrows()):
-            ax.annotate(row["Symbol"], (row["log2FC_shrunk"], -np.log10(row["padj"])),
+            ax.annotate(row["Symbol"], (row["log2FoldChange"], -np.log10(row["padj"])),
                         xytext=(direction * xlim * 0.95, ytop * (0.97 - 0.07 * i)), textcoords="data",
                         ha="right" if direction > 0 else "left", va="center", fontsize=7, color=ps.INK,
                         arrowprops=dict(arrowstyle="-", color=ps.INK_MUTED, lw=0.5, shrinkA=1, shrinkB=2))
     ax.set_xlim(-xlim, xlim)
     ax.set_ylim(0, ytop * 1.05)
-    ax.set_xlabel("Expression (shrunken log2 fold change, AD / Control)")
+    ax.set_xlabel("Expression (log2 fold change, AD / Control)")
     ax.set_ylabel("Significance (−log10 adjusted p-value)")
-    ax.set_title(f"Volcano plot, all genes ({name} model); dashed = FDR {ALPHA}")
-    ax.legend(markerscale=4, loc="upper center", fontsize=7)
-    save(fig, f"10_volcano_{name}.png")
+    ax.set_title(f"Volcano plot, all genes\nSignificant: FDR < {ALPHA} and "
+                 f"|log2FC| ≥ {LFC_THRESHOLD:.2f} (1.5-fold); dashed lines = cutoffs", fontsize=9)
+    ax.legend(markerscale=4, loc="upper center", fontsize=7, frameon=True, facecolor=ps.SURFACE,
+              edgecolor=ps.GRID, framealpha=1)  # solid box so the cutoff lines don't run through the text
+    save(fig, "05_volcano.png")
 
 
 # ---------------------------------------------------------------- Part C: descriptive PCA
@@ -454,18 +387,7 @@ def fig_pca_covariates(pcs, var, qc):
     fig.suptitle("PCA of normalized expression (VST, retained samples), colored by diagnosis, confounders "
                  "and batch proxies", fontweight="bold")
     fig.tight_layout()
-    save(fig, "05_pca_covariates.png")
-
-
-def fig_pc_r2(r2, var):
-    fig, ax = plt.subplots(figsize=(1.6 * r2.shape[1] + 2.5, 0.5 * r2.shape[0] + 1.5))
-    sns.heatmap(r2, ax=ax, cmap=ps.SEQUENTIAL_CMAP, vmin=0, vmax=max(0.5, r2.values.max()), annot=True,
-                fmt=".2f", annot_kws={"fontsize": 7}, cbar_kws={"label": "R²"}, linewidths=1, linecolor=ps.SURFACE)
-    ax.set_xticklabels([f"{c}\n{v:.1f}%" for c, v in zip(r2.columns, var)], rotation=0)
-    ax.grid(False)
-    ax.set_title(f"Variance of each PC explained by each covariate (VST; PCs with > {MIN_PC_VARIANCE_PCT}% variance)",
-                 fontsize=9)
-    save(fig, "06_pc_covariate_r2.png")
+    save(fig, "03_pca_covariates.png")
 
 
 # ---------------------------------------------------------------- main
@@ -491,7 +413,7 @@ def main():
     log_norm, vst_blind = normalize_for_qc(counts, qc, inference)
     sex, y_genes = sex_check(log_norm, annot, qc)
     qc = qc.join(sex)
-    qc, pcs_qc, var_qc, corr, link = flag_outliers(vst_blind, qc)
+    qc, pcs_qc, var_qc = flag_outliers(vst_blind, qc)
     qc = exclusion_reasons(qc)
     note(f"Phase 3 flags: sex check {qc.sex_mismatch.sum()}, PCA {qc.flag_pca.sum()}")
     excl = qc.loc[qc["excluded_phase3"], ["case_id", "group", "sex", "age", "lib_size", "exclusion_reason_phase3"]]
@@ -499,8 +421,6 @@ def main():
     note(f"Excluded {len(excl)} sample(s) in Phase 3: {excl['exclusion_reason_phase3'].to_dict() or 'none'}")
     fig_sex_check(sex, qc, y_genes)
     fig_pca_outliers(pcs_qc, var_qc, qc)
-    fig_dendrogram(link, qc)
-    fig_correlation_heatmap(corr, link, qc)
 
     # Final per-sample table: all Phase 1 samples, final `excluded` status and combined reason
     final = qc_all.join(qc.drop(columns=qc_all.columns.intersection(qc.columns)))
@@ -518,45 +438,37 @@ def main():
     for s, ids in sets.items():
         note(f"{s}: {len(ids)} genes in set, {counts.index.isin(ids).sum()} pass the Phase 2 filter")
 
-    results, summary = {}, []
-    for name, design in MODELS.items():
-        dds, res = run_model(name, design, to_anndata_counts(counts), meta, inference)
-        res = annotate(res, annot, sets)
-        results[name] = res
-        res.sort_values("pvalue").to_csv(OUT_DIR / f"de_{name}_all_genes.csv")
-        metab = res[res[[f"in_{s}" for s in sets]].any(axis=1)]
-        metab.sort_values("pvalue").to_csv(OUT_DIR / f"de_{name}_metabolic_genes.csv")
-        summary += summarize(name, res, sets)
-        fig_dispersion(dds, name)
-        fig_pvalue_hist(res, name, sets)
-        fig_ma(res, name)
-        fig_volcano(res, name)
-        if name == "base":
-            # Variance-stabilized expression for Phase 4 per-sample gene-set scoring (GSVA/ssGSEA)
-            dds.vst(use_design=True)
-            vst = pd.DataFrame(dds.layers["vst_counts"].T, index=dds.var_names.astype(int), columns=dds.obs_names)
-            vst.index.name = "GeneID"
-            vst.to_csv(OUT_DIR / "vst_counts.tsv.gz", sep="\t", float_format="%.4f")
-
-            # ---- Part C: descriptive PCA on the normalized data: do batch proxies or confounders drive it?
-            pcs, var, r2 = pca_covariates(vst, qc)
-            pcs.to_csv(OUT_DIR / "pca_scores.csv", index_label="sample")
-            r2.to_csv(OUT_DIR / "pc_covariate_r2.csv")
-            fig_pca_covariates(pcs, var, qc)
-            fig_pc_r2(r2, var)
-            pca_lines = [f"PCA on VST (top {N_TOP_VAR_GENES} variable genes), PCs with > {MIN_PC_VARIANCE_PCT}% "
-                         "variance: " + ", ".join(f"{pc} {v:.1f}%" for pc, v in zip(pcs.columns, var)),
-                         "R² of each covariate on each PC:", r2.round(3).to_string()]
-
-    summary = pd.DataFrame(summary)
+    dds, res = run_model(to_anndata_counts(counts), meta, inference)
+    res = annotate(res, annot, sets)
+    res.sort_values("pvalue").to_csv(OUT_DIR / "de_all_genes.csv")
+    metab = res[res[[f"in_{s}" for s in sets]].any(axis=1)]
+    metab.sort_values("pvalue").to_csv(OUT_DIR / "de_metabolic_genes.csv")
+    summary = pd.DataFrame(summarize(res, sets))
     summary.to_csv(OUT_DIR / "de_summary.csv", index=False)
-    lines += ["", f"Design formulas: {MODELS}", f"Contrast: {CONTRAST}; FDR cutoff {ALPHA}", "",
+    fig_ma(res)
+    fig_volcano(res)
+
+    # Variance-stabilized expression for Phase 4 per-sample gene-set scoring (GSVA/ssGSEA)
+    dds.vst(use_design=True)
+    vst = pd.DataFrame(dds.layers["vst_counts"].T, index=dds.var_names.astype(int), columns=dds.obs_names)
+    vst.index.name = "GeneID"
+    vst.to_csv(OUT_DIR / "vst_counts.tsv.gz", sep="\t", float_format="%.4f")
+
+    # ---- Part C: descriptive PCA on the normalized data: do batch proxies or confounders drive it?
+    pcs, var, r2 = pca_covariates(vst, qc)
+    pcs.to_csv(OUT_DIR / "pca_scores.csv", index_label="sample")
+    r2.to_csv(OUT_DIR / "pc_covariate_r2.csv")
+    fig_pca_covariates(pcs, var, qc)
+    pca_lines = [f"PCA on VST (top {N_TOP_VAR_GENES} variable genes), PCs with > {MIN_PC_VARIANCE_PCT}% "
+                 "variance: " + ", ".join(f"{pc} {v:.1f}%" for pc, v in zip(pcs.columns, var)),
+                 "R² of each covariate on each PC:", r2.round(3).to_string()]
+
+    lines += ["", f"Design: {DESIGN}", f"Contrast: {CONTRAST}; significant = FDR < {ALPHA} and |log2FC| >= {LFC_THRESHOLD:.3f} (1.5-fold)", "",
               summary.to_string(index=False), ""] + pca_lines
-    for name, res in results.items():
-        top = res[res[[f"in_{s}" for s in sets]].any(axis=1)].nsmallest(10, "padj")
-        lines += ["", f"Top 10 metabolic genes, {name} model:",
-                  top[["Symbol", "baseMean", "log2FoldChange", "padj"]].to_string(
-                      formatters={"baseMean": "{:.0f}".format, "log2FoldChange": "{:.3f}".format, "padj": "{:.2e}".format})]
+    top = metab.nsmallest(10, "padj")
+    lines += ["", "Top 10 metabolic genes by adjusted p-value:",
+              top[["Symbol", "baseMean", "log2FoldChange", "padj", "significant"]].to_string(
+                  formatters={"baseMean": "{:.0f}".format, "log2FoldChange": "{:.3f}".format, "padj": "{:.2e}".format})]
     (OUT_DIR / "de_summary.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines[lines.index(""):]))
     print(f"\nWrote outputs to {OUT_DIR}")
