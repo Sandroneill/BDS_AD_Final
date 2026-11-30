@@ -1,0 +1,25 @@
+Phase 4: Gene-Set & Pathway Analysis Summary (Role C)
+
+1. Preranked GSEA (DESeq2 Wald statistic):
+     model        gene_set  genes_in_set      ES     NES  p_value  q_value_BH
+      base    MitoCarta3.0          1093 -0.3844 -2.3999 0.000803    0.001215
+      base     KEGG_OXPHOS           125 -0.5357 -2.6617 0.000941    0.001215
+      base KEGG_Glycolysis            52 -0.4274 -1.8162 0.002893    0.002893
+neuron_adj    MitoCarta3.0          1093 -0.4825 -2.8102 0.000975    0.001215
+neuron_adj     KEGG_OXPHOS           125 -0.6363 -2.9602 0.001012    0.001215
+neuron_adj KEGG_Glycolysis            52 -0.4982 -2.0019 0.000996    0.001215
+
+2. Per-Sample ssGSEA Scores (AD vs Control, Braak, Neuron Score):
+       gene_set  control_median  ad_median  diff_median_AD_minus_Control      p_value  spearman_braak_rho  spearman_braak_p  spearman_neuron_rho  spearman_neuron_p   q_value_BH
+   MitoCarta3.0          0.1638     0.1516                       -0.0122 1.756482e-06             -0.3402      5.494486e-09               0.2347       7.316190e-05 2.634723e-06
+    KEGG_OXPHOS          0.3607     0.3438                       -0.0169 2.674795e-08             -0.4056      1.802624e-12               0.4531       1.401441e-15 8.024385e-08
+KEGG_Glycolysis          0.2039     0.1985                       -0.0054 9.052910e-05             -0.2442      3.743746e-05               0.1735       3.579949e-03 9.052910e-05
+
+3. Sub-Cohort Sensitivity Analysis (GSE95587 Overlap):
+       subcohort  n_control  n_AD        gene_set  diff_median_AD_minus_Control      p_value  q_value_BH
+new_in_GSE125583         41   154    MitoCarta3.0                       -0.0155 2.517331e-06    0.000008
+new_in_GSE125583         41   154     KEGG_OXPHOS                       -0.0189 4.657446e-07    0.000003
+new_in_GSE125583         41   154 KEGG_Glycolysis                       -0.0061 1.582612e-03    0.003165
+also_in_GSE95587         26    59    MitoCarta3.0                       -0.0032 1.234908e-01    0.123491
+also_in_GSE95587         26    59     KEGG_OXPHOS                       -0.0113 2.126336e-02    0.031895
+also_in_GSE95587         26    59 KEGG_Glycolysis                       -0.0039 3.002563e-02    0.036031
