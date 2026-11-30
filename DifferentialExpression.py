@@ -3,13 +3,11 @@
 DESeq2 models RAW counts (negative binomial GLM with its own size-factor normalization),
 so the input is Phase 2's filtered raw count matrix, not normalized values.
 
-Two models, both comparing AD to Control (reference):
+One model, comparing AD to Control (reference):
     base        ~ age + sex + cohort + group
-    neuron_adj  ~ age + sex + cohort + neuron_score + group
-"cohort" = subject also sequenced in GSE95587 (within-study batch proxy, from Phase 2).
-"neuron_score" = Phase 2 neuronal marker score. AD has fewer neurons (Phase 2), and the score explains
-88% of PC1, so neuron_adj asks whether a gene changes beyond what neuronal loss alone predicts.
-The two models answer different questions; report both. Continuous covariates are z-scored.
+"age" and "sex" are the Phase 2 confounder candidates; "cohort" = subject also sequenced in
+GSE95587 (within-study batch proxy, from Phase 2). Age is z-scored.
+Cell-type composition (e.g. neuronal loss) is not adjusted for (team decision); state it as a limitation.
 
 Inputs:
     results/phase2/{counts_filtered.tsv.gz, sample_qc.csv}
@@ -47,7 +45,6 @@ ALPHA = 0.05   # FDR (Benjamini-Hochberg adjusted p) cutoff
 N_CPUS = 8
 MODELS = {
     "base": "~ age_z + sex + cohort + group",
-    "neuron_adj": "~ age_z + sex + cohort + neuron_z + group",
 }
 CONTRAST = ["group", "AD", "Control"]
 SHRINK_COEFF = "group[T.AD]"
@@ -67,7 +64,6 @@ def load_inputs():
         "sex": qc["sex"].astype(str),
         "cohort": np.where(qc["in_GSE95587"], "also_GSE95587", "new"),
         "age_z": zscore(qc["age"]),
-        "neuron_z": zscore(qc["score_Neuron"]),
     }, index=qc.index)
     annot = pd.read_csv(P1_DIR / "gene_annotation.tsv", sep="\t", index_col="GeneID")
     counts_t = counts.T
@@ -168,28 +164,6 @@ def fig_ma(res, name):
     plt.close(fig)
 
 
-def fig_model_comparison(results, sets):
-    a, b = results["base"], results["neuron_adj"]
-    fig, axes = plt.subplots(1, len(sets), figsize=(4.2 * len(sets), 4))
-    for ax, s in zip(axes, sets):
-        m = a[f"in_{s}"]
-        ax.scatter(a.loc[m, "log2FoldChange"], b.loc[a.index[m], "log2FoldChange"], s=8, color=SET_COLORS[s],
-                   alpha=0.7, linewidths=0)
-        lim = np.nanmax(np.abs(np.r_[a.loc[m, "log2FoldChange"], b.loc[a.index[m], "log2FoldChange"]])) * 1.05
-        ax.plot([-lim, lim], [-lim, lim], color=ps.INK_MUTED, ls="--", lw=1)
-        ax.axhline(0, color=ps.AXIS, lw=0.8)
-        ax.axvline(0, color=ps.AXIS, lw=0.8)
-        ax.set_xlim(-lim, lim)
-        ax.set_ylim(-lim, lim)
-        ax.set_title(f"{s} (n={m.sum()})")
-        ax.set_xlabel("log2FC, base model")
-    axes[0].set_ylabel("log2FC, neuron-adjusted model")
-    fig.suptitle("AD vs Control fold changes before and after adjusting for neuronal content", fontweight="bold")
-    fig.tight_layout()
-    fig.savefig(FIG_DIR / "model_comparison_metabolic.png")
-    plt.close(fig)
-
-
 # ---------------------------------------------------------------- main
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -222,7 +196,6 @@ def main():
             vst.index.name = "GeneID"
             vst.to_csv(OUT_DIR / "vst_counts.tsv.gz", sep="\t", float_format="%.4f")
 
-    fig_model_comparison(results, sets)
     summary = pd.DataFrame(summary)
     summary.to_csv(OUT_DIR / "de_summary.csv", index=False)
 
@@ -232,10 +205,6 @@ def main():
         lines += ["", f"Top 10 metabolic genes, {name} model:",
                   top[["Symbol", "baseMean", "log2FoldChange", "padj"]].to_string(
                       formatters={"baseMean": "{:.0f}".format, "log2FoldChange": "{:.3f}".format, "padj": "{:.2e}".format})]
-    a, b = results["base"], results["neuron_adj"]
-    metab = a[a[[f"in_{s}" for s in sets]].any(axis=1)].index
-    r = np.corrcoef(a.loc[metab, "log2FoldChange"], b.loc[metab, "log2FoldChange"])[0, 1]
-    lines += ["", f"Metabolic genes: correlation of log2FC between models r = {r:.2f}"]
     (OUT_DIR / "de_summary.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nWrote outputs to {OUT_DIR}")

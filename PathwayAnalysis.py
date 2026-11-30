@@ -3,23 +3,22 @@
 Runs two complementary gene-set analyses across the Phase 0 metabolic libraries
 (MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis):
   1. Ranked Gene-Set Enrichment Analysis (GSEA / prerank) ranked by the DESeq2 Wald statistic
-     (`stat`) from both the `base` and `neuron_adj` models.
+     (`stat`) from the `base` model (~ age + sex + cohort + group).
   2. Per-sample pathway scoring (ssGSEA-style rank enrichment on VST expression from the `base`
-     model), testing AD vs. Control differences (Mann-Whitney U) and correlation with Braak stage
-     and neuronal marker score.
-  3. Sensitivity analysis comparing `base` vs. `neuron_adj` enrichment and leave-one-study-out
-     (`new` vs. `also_GSE95587` sub-cohorts) per-sample pathway score shifts.
+     model), testing AD vs. Control differences (Mann-Whitney U) and correlation with Braak stage.
+  3. Sensitivity analysis: leave-one-study-out style comparison of per-sample pathway score shifts
+     in the `new` vs. `also_GSE95587` sub-cohorts.
 
 Inputs:
     results/phase2/sample_qc.csv
-    results/phase3/{de_base_all_genes.csv, de_neuron_adj_all_genes.csv, vst_counts.tsv.gz}
+    results/phase3/{de_base_all_genes.csv, vst_counts.tsv.gz}
     gene_sets/metabolic_gene_sets.tsv  (built by GeneSets.py if missing)
 
 Outputs (results/phase4/):
-    gsea_results.csv               ranked enrichment (ES, NES, p-value, BH q-value) across models & gene sets
+    gsea_results.csv               ranked enrichment (ES, NES, p-value, BH q-value) per gene set
     sample_pathway_scores.csv      per-sample ssGSEA-style scores for retained samples
     pathway_group_tests.csv        AD vs Control and Braak correlation tests on per-sample scores
-    sensitivity_analysis.csv       robustness across neuron adjustment and GSE95587 sub-cohorts
+    sensitivity_analysis.csv       robustness across GSE95587 sub-cohorts
     phase4_summary.txt             plain-text summary of key numbers for reporting
     figures/*.png                  enrichment curves, NES dot plot, and per-sample score boxplots
 """
@@ -45,6 +44,7 @@ FIG_DIR = OUT_DIR / "figures"
 
 N_PERM = 2000
 SEED = 0
+MODELS = ["base"]  # Phase 3 DE models to run GSEA on
 SET_COLORS = {
     "MitoCarta3.0": "#1baf7a",
     "KEGG_OXPHOS": "#6250d6",
@@ -128,9 +128,10 @@ def compute_ssgsea_scores(vst: pd.DataFrame, sets: dict[str, list[int]], alpha: 
 
 
 def fig_gsea_running(curves: dict, gsea_df: pd.DataFrame):
-    models = ["base", "neuron_adj"]
+    models = MODELS
     set_names = list(SET_COLORS.keys())
-    fig, axes = plt.subplots(len(models), len(set_names), figsize=(4.2 * len(set_names), 3.3 * len(models)), sharey="row")
+    fig, axes = plt.subplots(len(models), len(set_names), figsize=(4.2 * len(set_names), 3.3 * len(models)),
+                             sharey="row", squeeze=False)
     for r, model in enumerate(models):
         for c, s in enumerate(set_names):
             ax = axes[r, c]
@@ -155,9 +156,9 @@ def fig_gsea_running(curves: dict, gsea_df: pd.DataFrame):
 def fig_nes_dotplot(gsea_df: pd.DataFrame):
     fig, ax = plt.subplots(figsize=(6.5, 3.8))
     y_map = {s: i for i, s in enumerate(SET_COLORS.keys())}
-    offsets = {"base": -0.12, "neuron_adj": 0.12}
-    markers = {"base": "o", "neuron_adj": "s"}
-    for model in ["base", "neuron_adj"]:
+    offsets = {"base": 0.0}
+    markers = {"base": "o"}
+    for model in MODELS:
         sub = gsea_df[gsea_df["model"] == model]
         ys = [y_map[s] + offsets[model] for s in sub["gene_set"]]
         sizes = np.clip(-np.log10(sub["q_value_BH"].clip(lower=1e-6)) * 45, 35, 220)
@@ -174,8 +175,9 @@ def fig_nes_dotplot(gsea_df: pd.DataFrame):
     ax.axvline(0, color=ps.INK_MUTED, ls="--", lw=1)
     ax.set_yticks(list(y_map.values()), list(y_map.keys()))
     ax.set_xlabel("Normalized Enrichment Score (NES; AD vs Control)")
-    ax.set_title("Pathway NES comparison: base vs. neuron-adjusted models")
-    ax.legend(loc="best", fontsize=8)
+    ax.set_title("Pathway NES (base model; marker size = −log10 q)")
+    if len(MODELS) > 1:  # a legend is only needed to tell models apart
+        ax.legend(loc="best", fontsize=8)
     fig.tight_layout()
     fig.savefig(FIG_DIR / "02_pathway_nes_dotplot.png")
     plt.close(fig)
@@ -221,7 +223,7 @@ def main():
     # 1. Ranked GSEA on DESeq2 Wald statistics (`stat`)
     gsea_rows = []
     curves = {}
-    for model in ["base", "neuron_adj"]:
+    for model in MODELS:
         de = pd.read_csv(P3_DIR / f"de_{model}_all_genes.csv", index_col="GeneID")
         ranked = de["stat"].dropna()
         for set_name, ids in sets.items():
@@ -247,7 +249,7 @@ def main():
     vst = vst[common]
 
     scores = compute_ssgsea_scores(vst, sets)
-    sample_df = qc[["group", "age", "sex", "braak", "braak_stage", "in_GSE95587", "score_Neuron"]].join(scores)
+    sample_df = qc[["group", "age", "sex", "braak", "braak_stage", "in_GSE95587"]].join(scores)
     sample_df.to_csv(OUT_DIR / "sample_pathway_scores.csv", index_label="sample")
 
     group_rows = []
@@ -257,7 +259,6 @@ def main():
         pval = stats.mannwhitneyu(ad, ctl).pvalue
         braak_ok = sample_df[["braak_stage", s]].dropna()
         rho_braak, p_braak = stats.spearmanr(braak_ok["braak_stage"], braak_ok[s])
-        rho_neu, p_neu = stats.spearmanr(sample_df["score_Neuron"], sample_df[s])
         group_rows.append({
             "gene_set": s,
             "control_median": round(float(ctl.median()), 4),
@@ -266,8 +267,6 @@ def main():
             "p_value": float(pval),
             "spearman_braak_rho": round(float(rho_braak), 4),
             "spearman_braak_p": float(p_braak),
-            "spearman_neuron_rho": round(float(rho_neu), 4),
-            "spearman_neuron_p": float(p_neu),
         })
     group_df = pd.DataFrame(group_rows)
     group_df["q_value_BH"] = multipletests(group_df["p_value"], method="fdr_bh")[1]
@@ -304,7 +303,7 @@ def main():
         "1. Preranked GSEA (DESeq2 Wald statistic):",
         gsea_df.to_string(index=False),
         "",
-        "2. Per-Sample ssGSEA Scores (AD vs Control, Braak, Neuron Score):",
+        "2. Per-Sample ssGSEA Scores (AD vs Control, Braak):",
         group_df.to_string(index=False),
         "",
         "3. Sub-Cohort Sensitivity Analysis (GSE95587 Overlap):",
