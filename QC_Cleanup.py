@@ -6,17 +6,18 @@ Steps (project outline, Phase 2):
      plus a reported-vs-expressed sex check. Every exclusion and its reason goes to exclusions.csv.
   3. Assess batch. GSE125583 is a single study, so the batch proxies are "subject also sequenced
      in GSE95587" and sequencing depth. These become model covariates in Phase 3; counts are NOT corrected.
-  4. Check confounders: age, sex, Braak stage, library size, mitochondrial read fraction and
-     cell-type composition (marker-gene scores). PMI and RIN are not available for GSE125583 and
-     are not used.
+  4. Check confounders: age and sex only (team decision). PMI and RIN are not available for
+     GSE125583 and are not used.
+
+Only principal components explaining >= MIN_PC_VARIANCE_PCT of the variance are kept and reported.
 
 Inputs:  results/phase1/{metadata.csv, counts_raw.tsv.gz, gene_annotation.tsv}  (from DataPreprocessing.py)
 Outputs: results/phase2/
     counts_filtered.tsv.gz    RAW counts, kept genes x kept samples (input for Phase 3 DE)
-    sample_qc.csv             metadata + QC metrics + outlier flags + cell-type scores + PCs, all samples
+    sample_qc.csv             metadata + QC metrics + outlier flags + PCs, all samples
     exclusions.csv            every excluded sample and why
-    group_comparisons.csv     AD vs Control comparison of each potential confounder
-    pc_covariate_r2.csv       variance of each top PC explained by each covariate (R^2)
+    group_comparisons.csv     AD vs Control comparison of each confounder candidate (age, sex)
+    pc_covariate_r2.csv       variance of each kept PC explained by diagnosis, confounders and batch proxies (R^2)
     qc_summary.txt            key numbers from this run
     figures/*.png
 """
@@ -46,7 +47,7 @@ FIG_DIR = OUT_DIR / "figures"
 MIN_CPM = 1.0            # a gene is "expressed" in a sample at >= 1 count per million
 # A gene is kept if expressed in at least as many samples as the smaller group (Controls), edgeR-style.
 N_TOP_VAR_GENES = 500    # most variable genes used for PCA
-N_PCS = 10
+MIN_PC_VARIANCE_PCT = 5  # keep only PCs explaining at least this % of variance
 LIBSIZE_MAD_CUTOFF = 3   # flag LOW library size: robust z of log10 reads below -this (deep libraries are not a defect)
 PCA_Z_CUTOFF = 3         # flag |robust z| on PC1 or PC2 above this
 CONNECTIVITY_Z_CUTOFF = -3  # flag standardized sample connectivity below this (Oldham et al. 2012)
@@ -58,15 +59,8 @@ OPPOSITE_SEX_FRACTION_CUTOFF = 0.05
 SEED = 0
 
 Y_GENES = ["RPS4Y1", "DDX3Y", "KDM5D", "UTY", "EIF1AY", "USP9Y", "ZFY"]
-# Canonical cell-type markers for bulk-brain deconvolution-style scoring.
-CELL_MARKERS = {
-    "Neuron": ["SNAP25", "SYT1", "STMN2", "RBFOX3", "GAD1", "SLC17A7"],
-    "Astrocyte": ["GFAP", "AQP4", "SLC1A2", "ALDH1L1"],
-    "Microglia": ["P2RY12", "CX3CR1", "CSF1R", "C1QB"],
-    "Oligodendrocyte": ["MBP", "MOG", "PLP1", "MOBP"],
-    "OPC": ["PDGFRA", "CSPG4", "VCAN"],
-    "Endothelial": ["CLDN5", "FLT1", "VWF"],
-}
+CONFOUNDERS = {"age": "numeric", "sex": "categorical"}
+BATCH_PROXIES = ["in_GSE95587", "log10_lib_size"]
 
 
 # ---------------------------------------------------------------- helpers
@@ -87,13 +81,19 @@ def expressed_gene_mask(counts, lib_size, min_samples):
     return (cpm >= MIN_CPM).sum(axis=1) >= min_samples
 
 
-def run_pca(logcpm, n_top=N_TOP_VAR_GENES, n_pcs=N_PCS):
-    """PCA of samples on the most variable genes (genes centered). Returns (scores df, % variance)."""
+def run_pca(logcpm, n_top=N_TOP_VAR_GENES):
+    """PCA of samples on the most variable genes (genes centered).
+
+    Returns (scores df, % variance) for the PCs explaining >= MIN_PC_VARIANCE_PCT of the variance
+    (always at least PC1 and PC2, which the outlier check and scatter plots use).
+    """
     top = logcpm.var(axis=1).nlargest(n_top).index
-    pca = PCA(n_components=n_pcs, random_state=SEED)
+    pca = PCA(random_state=SEED)
     scores = pca.fit_transform(logcpm.loc[top].T.values)
-    cols = [f"PC{i + 1}" for i in range(n_pcs)]
-    return pd.DataFrame(scores, index=logcpm.columns, columns=cols), pca.explained_variance_ratio_ * 100
+    var = pca.explained_variance_ratio_ * 100
+    n_keep = max(2, int((var >= MIN_PC_VARIANCE_PCT).sum()))
+    cols = [f"PC{i + 1}" for i in range(n_keep)]
+    return pd.DataFrame(scores[:, :n_keep], index=logcpm.columns, columns=cols), var[:n_keep]
 
 
 def r_squared(y, x):
@@ -150,29 +150,20 @@ def sex_check(counts, lib_size, annot, meta):
     return out
 
 
-def celltype_scores(logcpm, annot):
-    """Per cell type: mean of the z-scored logCPM of its markers (markers that passed the gene filter)."""
-    z = logcpm.sub(logcpm.mean(axis=1), axis=0).div(logcpm.std(axis=1), axis=0)
-    scores, used = {}, {}
-    for ct, genes in CELL_MARKERS.items():
-        ids = symbols_to_ids(annot, genes)
-        ids = {s: g for s, g in ids.items() if g in z.index}
-        used[ct] = list(ids)
-        scores[f"score_{ct}"] = z.loc[list(ids.values())].mean()
-    return pd.DataFrame(scores), used
-
-
 def compare_groups(qc, covariates):
-    """AD vs Control for each covariate: Mann-Whitney U (numeric) or chi-square (categorical)."""
+    """AD vs Control for each covariate: Welch's t-test (numeric) or chi-square (categorical).
+
+    Welch's t-test (unequal variances) because the groups differ in size and spread.
+    """
     rows = []
     ad, ctl = qc[qc["group"] == "AD"], qc[qc["group"] == "Control"]
     for name, kind in covariates.items():
         if kind == "numeric":
             a, c = ad[name].dropna(), ctl[name].dropna()
-            p = stats.mannwhitneyu(a, c).pvalue
-            rows.append(dict(covariate=name, test="Mann-Whitney U",
-                             control=f"median {c.median():.3g} (IQR {c.quantile(.25):.3g}-{c.quantile(.75):.3g})",
-                             AD=f"median {a.median():.3g} (IQR {a.quantile(.25):.3g}-{a.quantile(.75):.3g})",
+            p = stats.ttest_ind(a, c, equal_var=False).pvalue
+            rows.append(dict(covariate=name, test="Welch t-test",
+                             control=f"mean {c.mean():.3g} (SD {c.std():.2g})",
+                             AD=f"mean {a.mean():.3g} (SD {a.std():.2g})",
                              p_value=p))
         else:
             tab = pd.crosstab(qc[name], qc["group"])
@@ -275,10 +266,10 @@ def fig_pca_covariates(pcs, var, qc):
     panels = [("group", "Diagnosis", ps.GROUP_COLORS, None),
               ("sex", "Sex", ps.SEX_COLORS, {"F": "Female", "M": "Male"}),
               ("in_GSE95587", "Batch proxy: GSE95587 overlap", ps.COHORT_COLORS, ps.COHORT_LABELS),
-              ("log10_lib_size", "Library size (log10 reads)", None, None),
-              ("age", "Age at death", None, None),
-              ("score_Neuron", "Neuronal marker score", None, None)]
+              ("log10_lib_size", "Batch proxy: library size (log10 reads)", None, None),
+              ("age", "Age at death", None, None)]
     fig, axes = plt.subplots(2, 3, figsize=(13, 8))
+    axes.flat[-1].set_visible(False)
     for ax, (col, title, cmap, labels) in zip(axes.flat, panels):
         if cmap:
             for k, c in cmap.items():
@@ -291,13 +282,13 @@ def fig_pca_covariates(pcs, var, qc):
         ax.set_title(title)
         ax.set_xlabel(f"PC1 ({var[0]:.1f}%)")
         ax.set_ylabel(f"PC2 ({var[1]:.1f}%)")
-    fig.suptitle("PCA of retained samples, colored by candidate covariates", fontweight="bold")
+    fig.suptitle("PCA of retained samples, colored by diagnosis, confounders and batch proxies", fontweight="bold")
     fig.tight_layout()
     save(fig, "06_pca_covariates.png")
 
 
 def fig_pc_r2(r2, var):
-    fig, ax = plt.subplots(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(1.6 * r2.shape[1] + 2.5, 0.5 * r2.shape[0] + 1.5))
     sns.heatmap(r2, ax=ax, cmap=ps.SEQUENTIAL_CMAP, vmin=0, vmax=max(0.5, r2.values.max()), annot=True,
                 fmt=".2f", annot_kws={"fontsize": 7}, cbar_kws={"label": "R²"}, linewidths=1, linecolor=ps.SURFACE)
     ax.set_xticklabels([f"{c}\n{v:.1f}%" for c, v in zip(r2.columns, var)], rotation=0)
@@ -306,46 +297,33 @@ def fig_pc_r2(r2, var):
     save(fig, "07_pc_covariate_r2.png")
 
 
-def fig_box_by_group(qc, cols, titles, name, suptitle, comparisons):
-    ncol = 3
-    nrow = int(np.ceil(len(cols) / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(11, 3.4 * nrow))
+def fig_confounders_by_group(qc, comparisons):
+    """Age (box + points) and sex (fraction of each group) by diagnosis."""
+    p = comparisons.set_index("covariate")["p_value"]
+    fig, (ax_age, ax_sex) = plt.subplots(1, 2, figsize=(9, 3.6))
     rng = np.random.default_rng(SEED)
-    for ax, col, title in zip(axes.flat, cols, titles):
-        data = [qc.loc[qc.group == g, col].dropna() for g in ["Control", "AD"]]
-        ax.boxplot(data, positions=[0, 1], widths=0.5, showfliers=False,
+    data = [qc.loc[qc.group == g, "age"] for g in ["Control", "AD"]]
+    ax_age.boxplot(data, positions=[0, 1], widths=0.5, showfliers=False,
                    medianprops=dict(color=ps.INK, lw=1.5), boxprops=dict(color=ps.INK_MUTED),
                    whiskerprops=dict(color=ps.INK_MUTED), capprops=dict(color=ps.INK_MUTED))
-        for i, (g, d) in enumerate(zip(["Control", "AD"], data)):
-            ax.scatter(i + rng.uniform(-0.15, 0.15, len(d)), d, s=8, color=ps.GROUP_COLORS[g], alpha=0.6, linewidths=0)
-        q = comparisons.set_index("covariate").loc[col, "q_value_BH"]
-        ax.set_title(f"{title}\nAD vs Control q = {q:.2g}")
-        ax.set_xticks([0, 1], ["Control", "AD"])
-    for ax in axes.flat[len(cols):]:
-        ax.set_visible(False)
-    fig.suptitle(suptitle, fontweight="bold")
-    fig.tight_layout()
-    save(fig, name)
+    for i, (g, d) in enumerate(zip(["Control", "AD"], data)):
+        ax_age.scatter(i + rng.uniform(-0.15, 0.15, len(d)), d, s=8, color=ps.GROUP_COLORS[g], alpha=0.6, linewidths=0)
+    ax_age.set_xticks([0, 1], ["Control", "AD"])
+    ax_age.set_ylabel("Age at death (years)")
+    ax_age.set_title(f"Age\nWelch t-test p = {p['age']:.2g}")
 
-
-def fig_categorical_by_group(qc):
-    fig, axes = plt.subplots(1, 3, figsize=(11, 3.4))
-    for ax, col, title, order in [(axes[0], "sex", "Sex", ["F", "M"]),
-                                  (axes[1], "in_GSE95587", "Also in GSE95587", [False, True]),
-                                  (axes[2], "braak", "Braak stage", ["I", "II", "III", "IV", "V", "VI"])]:
-        tab = pd.crosstab(qc[col], qc["group"]).reindex(order).fillna(0)
-        frac = tab / tab.sum()
-        x = np.arange(len(order))
-        for j, g in enumerate(["Control", "AD"]):
-            ax.bar(x + (j - 0.5) * 0.38, frac[g], width=0.36, color=ps.GROUP_COLORS[g], label=g)
-        ax.set_xticks(x, [{False: "No", True: "Yes"}.get(o, str(o)) for o in order])
-        ax.set_ylabel("Fraction of group")
-        ax.set_title(title)
-    fig.suptitle("Categorical covariates by diagnosis (retained samples)", fontweight="bold")
+    frac = pd.crosstab(qc["sex"], qc["group"], normalize="columns").reindex(["F", "M"])
+    x = np.arange(2)
+    for j, g in enumerate(["Control", "AD"]):
+        ax_sex.bar(x + (j - 0.5) * 0.38, frac[g], width=0.36, color=ps.GROUP_COLORS[g], label=g)
+    ax_sex.set_xticks(x, ["Female", "Male"])
+    ax_sex.set_ylabel("Fraction of group")
+    ax_sex.set_title(f"Sex\nChi-square p = {p['sex']:.2g}")
+    ax_sex.set_ylim(0, 0.75)
+    ax_sex.legend(loc="upper center", ncol=2)
+    fig.suptitle("Confounder candidates by diagnosis (retained samples)", fontweight="bold")
     fig.tight_layout()
-    fig.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c, label=g) for g, c in ps.GROUP_COLORS.items()],
-               loc="upper right", ncol=2, bbox_to_anchor=(1.0, 1.02))
-    save(fig, "10_categorical_by_group.png")
+    save(fig, "08_confounders_by_group.png")
 
 
 # ---------------------------------------------------------------- main
@@ -369,9 +347,6 @@ def main():
     qc = meta.copy()
     qc["lib_size"] = lib_size
     qc["log10_lib_size"] = np.log10(lib_size)
-    qc["n_genes_detected"] = (counts > 0).sum(axis=0)
-    mt_ids = annot.index[annot["chromosome"] == "MT"]
-    qc["pct_mito"] = counts.loc[counts.index.intersection(mt_ids)].sum(axis=0) / lib_size * 100
 
     # ---- step 1 (preliminary): gene filter on all samples, used for outlier detection
     min_samples = int(meta["group"].value_counts().min())
@@ -451,42 +426,27 @@ def main():
          f"gene types {gene_types}")
     logcpm = log_cpm(counts_filtered, lib_k)
 
-    # ---- step 4: cell-type composition scores
-    scores, used = celltype_scores(logcpm, annot)
-    qk = qk.join(scores)
-    for ct, genes in used.items():
-        missing = sorted(set(CELL_MARKERS[ct]) - set(genes))
-        note(f"Cell-type markers {ct}: used {genes}" + (f"; not expressed/filtered out: {missing}" if missing else ""))
-
-    # ---- step 3: batch and confounder structure on retained samples
+    # ---- steps 3-4: batch proxies and confounders (age, sex) on retained samples
     pcs, var = run_pca(logcpm)
     qk = qk.join(pcs)
-    covars = ["group", "age", "sex", "braak_stage", "in_GSE95587", "log10_lib_size", "n_genes_detected",
-              "pct_mito"] + list(scores.columns)
+    note(f"PCs kept (>= {MIN_PC_VARIANCE_PCT}% variance): "
+         + ", ".join(f"{pc} {v:.1f}%" for pc, v in zip(pcs.columns, var)))
+    covars = ["group"] + list(CONFOUNDERS) + BATCH_PROXIES
     r2 = pd.DataFrame({pc: [r_squared(qk[pc], qk[c]) for c in covars] for pc in pcs.columns}, index=covars)
     r2.to_csv(OUT_DIR / "pc_covariate_r2.csv")
     note("Top covariate per PC (R²): " + "; ".join(
-        f"{pc} ({v:.1f}%): {r2[pc].idxmax()} {r2[pc].max():.2f}" for pc, v in zip(pcs.columns[:5], var[:5])))
+        f"{pc} ({v:.1f}%): {r2[pc].idxmax()} {r2[pc].max():.2f}" for pc, v in zip(pcs.columns, var)))
 
-    numeric = ["age", "log10_lib_size", "n_genes_detected", "pct_mito"] + list(scores.columns)
-    comparisons = compare_groups(qk, {**{c: "numeric" for c in numeric}, "sex": "categorical",
-                                      "in_GSE95587": "categorical"})
+    comparisons = compare_groups(qk, CONFOUNDERS)
     comparisons.to_csv(OUT_DIR / "group_comparisons.csv", index=False)
-    note("AD vs Control (BH q): " + "; ".join(f"{r.covariate} {r.q_value_BH:.2g}" for r in comparisons.itertuples()))
-    note("Braak stage by group:\n" + pd.crosstab(qk["braak"], qk["group"]).to_string())
+    note("AD vs Control (p): " + "; ".join(f"{r.covariate} {r.p_value:.2g} ({r.test})" for r in comparisons.itertuples()))
 
     fig_pca_covariates(pcs, var, qk)
     fig_pc_r2(r2, var)
-    fig_box_by_group(qk, ["age", "log10_lib_size", "pct_mito"], ["Age at death", "Library size (log10 reads)",
-                     "Mitochondrial reads (%)"], "08_numeric_covariates_by_group.png",
-                     "Numeric covariates by diagnosis (retained samples)", comparisons)
-    fig_box_by_group(qk, list(scores.columns), [c.replace("score_", "") + " score" for c in scores.columns],
-                     "09_celltype_scores_by_group.png",
-                     "Cell-type marker scores (mean z-scored log2 CPM of markers)", comparisons)
-    fig_categorical_by_group(qk)
+    fig_confounders_by_group(qk, comparisons)
 
-    # ---- save per-sample table (all samples; PCs and scores only for retained ones)
-    qc.join(qk[list(scores.columns) + list(pcs.columns)]).to_csv(OUT_DIR / "sample_qc.csv", index_label="sample")
+    # ---- save per-sample table (all samples; PCs only for retained ones)
+    qc.join(qk[list(pcs.columns)]).to_csv(OUT_DIR / "sample_qc.csv", index_label="sample")
     (OUT_DIR / "qc_summary.txt").write_text("\n".join(log) + "\n")
     print(f"Wrote outputs to {OUT_DIR}")
 
