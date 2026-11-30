@@ -10,7 +10,7 @@ Runs two complementary gene-set analyses across the Phase 0 metabolic libraries
      in the `new` vs. `also_GSE95587` sub-cohorts.
 
 Inputs:
-    results/phase2/sample_qc.csv
+    results/phase3/sample_qc.csv  (final sample QC: Phase 2 library size + Phase 3 expression checks)
     results/phase3/{de_base_all_genes.csv, vst_counts.tsv.gz}
     gene_sets/metabolic_gene_sets.tsv  (built by GeneSets.py if missing)
 
@@ -37,7 +37,6 @@ import GeneSets
 import plot_style as ps
 
 DATA_DIR = Path(__file__).resolve().parent
-P2_DIR = DATA_DIR / "results" / "phase2"
 P3_DIR = DATA_DIR / "results" / "phase3"
 OUT_DIR = DATA_DIR / "results" / "phase4"
 FIG_DIR = OUT_DIR / "figures"
@@ -217,7 +216,7 @@ def main():
     ps.apply()
 
     sets = GeneSets.load()
-    qc = pd.read_csv(P2_DIR / "sample_qc.csv", index_col="sample")
+    qc = pd.read_csv(P3_DIR / "sample_qc.csv", index_col="sample")
     qc = qc[~qc["excluded"]].copy()
 
     # 1. Ranked GSEA on DESeq2 Wald statistics (`stat`)

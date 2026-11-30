@@ -4,7 +4,7 @@ Makes a volcano plot and two heatmaps of the metabolic genes.
 Needs the outputs of QC_Cleanup.py and DifferentialExpression.py.
 
 Inputs:
-    results/phase2/sample_qc.csv
+    results/phase3/sample_qc.csv  (final sample QC: Phase 2 library size + Phase 3 expression checks)
     results/phase3/de_base_all_genes.csv
     results/phase3/vst_counts.tsv.gz
 Outputs (results/phase5/):
@@ -28,7 +28,6 @@ import plot_style as ps
 from DifferentialExpression import ALPHA, SET_COLORS
 
 DATA_DIR = Path(__file__).resolve().parent
-P2_DIR = DATA_DIR / "results" / "phase2"
 P3_DIR = DATA_DIR / "results" / "phase3"
 OUT_DIR = DATA_DIR / "results" / "phase5"
 FIG_DIR = OUT_DIR / "figures"
@@ -78,9 +77,9 @@ def fig_volcano(results):
                         xytext=(-1.25, ymax * (0.95 - 0.055 * i)), textcoords="data", fontsize=6.5, color=ps.INK,
                         ha="right", va="center",
                         arrowprops=dict(arrowstyle="-", color=ps.INK_MUTED, lw=0.5, shrinkA=1, shrinkB=2))
-        ax.set_xlabel("Shrunken log2 fold change (AD / Control)")
+        ax.set_xlabel("Expression (shrunken log2 fold change, AD / Control)")
         ax.set_ylim(0, ymax * 1.08)
-    axes[0].set_ylabel("−log10 adjusted p-value")
+    axes[0].set_ylabel("Significance (−log10 adjusted p-value)")
 
     handles = [Line2D([], [], marker="o", ls="", color=SET_COLORS[s], label=s) for s in SET_PRIORITY]
     handles += [Line2D([], [], marker="o", ls="", color=ps.INK_MUTED, alpha=0.5, label="Other genes"),
@@ -185,7 +184,7 @@ def main():
     ps.apply()
 
     results = {name: load_de(name) for name in MODELS}
-    qc = pd.read_csv(P2_DIR / "sample_qc.csv", index_col="sample")
+    qc = pd.read_csv(P3_DIR / "sample_qc.csv", index_col="sample")
     qc = qc[~qc["excluded"]]
     vst = pd.read_csv(P3_DIR / "vst_counts.tsv.gz", sep="\t", index_col="GeneID")
 
