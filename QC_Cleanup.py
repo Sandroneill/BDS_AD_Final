@@ -96,20 +96,20 @@ def compare_groups(qc, covariates):
 def fig_library_size(qc):
     fig, ax = plt.subplots(figsize=ps.SINGLE_COL)
     rng = np.random.default_rng(SEED)
+    x = pd.Series(np.nan, index=qc.index)  # jittered x of each sample, reused to circle the excluded ones
     for i, g in enumerate(["Control", "AD"]):
         d = qc[qc["group"] == g]
-        ax.scatter(i + rng.uniform(-0.18, 0.18, len(d)), d["lib_size"] / 1e6, s=14,
-                   color=ps.GROUP_COLORS[g], alpha=0.8, linewidths=0)
+        x[d.index] = i + rng.uniform(-0.18, 0.18, len(d))
+        ax.scatter(x[d.index], d["lib_size"] / 1e6, s=14, color=ps.GROUP_COLORS[g], alpha=0.8, linewidths=0)
     med, mad = np.median(np.log10(qc["lib_size"])), stats.median_abs_deviation(np.log10(qc["lib_size"]))
-    ax.axhline(10 ** (med - LIBSIZE_MAD_CUTOFF * 1.4826 * mad) / 1e6, color=ps.INK_MUTED, ls="--", lw=1)
+    cutoff = 10 ** (med - LIBSIZE_MAD_CUTOFF * 1.4826 * mad) / 1e6
+    ax.axhline(cutoff, color=ps.INK_MUTED, ls="--", lw=1)
     flagged = qc[qc["flag_libsize"]]
-    ax.scatter([0 if g == "Control" else 1 for g in flagged["group"]], flagged["lib_size"] / 1e6,
-               s=60, facecolors="none", edgecolors=ps.HIGHLIGHT, lw=1.2)
+    ax.scatter(x[flagged.index], flagged["lib_size"] / 1e6, s=60, facecolors="none", edgecolors=ps.HIGHLIGHT, lw=1.2)
     ax.set_yscale("log")
     ax.set_xticks([0, 1], [f"Control (n={sum(qc.group == 'Control')})", f"AD (n={sum(qc.group == 'AD')})"])
     ax.set_ylabel("Library size (million reads, log scale)")
-    ax.set_title(f"Library size per sample: {len(flagged)} excluded (circled, below dashed line = "
-                 f"-{LIBSIZE_MAD_CUTOFF} robust SD)", fontsize=9)
+    ax.set_title("Library size per sample")
     save(fig, "01_library_size.png")
 
 
@@ -137,7 +137,7 @@ def fig_confounders_by_group(qc, comparisons):
     ax_sex.set_title(f"Sex\nChi-square p = {p['sex']:.2g}")
     ax_sex.set_ylim(0, 0.75)
     ax_sex.legend(loc="upper center", ncol=2)
-    fig.suptitle("Confounder candidates by diagnosis (samples kept after library-size QC)", fontweight="bold")
+    fig.suptitle("Confounder candidates by diagnosis", fontweight="bold")
     fig.tight_layout()
     save(fig, "02_confounders_by_group.png")
 
