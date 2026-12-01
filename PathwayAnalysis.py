@@ -13,6 +13,9 @@ Inputs:
 Outputs (results/phase4/):
     gsea_results.csv               GSEApy prerank results per gene set (ES, NES, nominal p, FDR q, leading edge)
     gsea_subpathways.csv           GSEApy prerank results for each gene set's sub-pathways
+    significant_metabolic_genes.csv          significant DE genes (FDR < 0.05, |log2FC| >= log2 1.5) in any
+                                             metabolic gene set, with set and sub-pathway membership
+    significant_metabolic_genes_summary.csv  per-set counts of those genes (up/down in AD)
     figures/*.png                  one GSEA dot plot per gene set (sub-pathways)
 """
 from pathlib import Path
@@ -88,6 +91,36 @@ def fig_subpathway_dotplot(d: pd.DataFrame, gene_set: str, fname: str, xlim: flo
     plt.close(ax.figure)
 
 
+def significant_gene_tables(de: pd.DataFrame, sets: dict, subpathways: dict):
+    """Genes passing the Phase 3 DE filter (FDR < 0.05 and |log2FC| >= log2(1.5), column `significant`) that
+    belong to at least one metabolic gene set, with their set and sub-pathway membership; plus a per-set count
+    summary. Returns (genes table, summary table)."""
+    sig = de[de["significant"]]
+    rows = []
+    for gid, r in sig.iterrows():
+        member = {s: gid in set(ids) for s, ids in sets.items()}
+        if not any(member.values()):
+            continue
+        row = {"GeneID": gid, "Symbol": r["Symbol"], "log2FoldChange": round(r["log2FoldChange"], 4),
+               "padj": r["padj"], "direction": "Higher in AD" if r["log2FoldChange"] > 0 else "Higher in Control"}
+        for s in sets:
+            row[f"in_{s}"] = member[s]
+            row[f"{s}_subpathways"] = "; ".join(sorted(sp for sp, ids in subpathways[s].items() if gid in ids))
+        rows.append(row)
+    genes = pd.DataFrame(rows).sort_values("padj")
+
+    def counts(label, mask, tested):
+        return dict(gene_set=label, genes_tested=int(tested), significant=int(mask.sum()),
+                    pct_of_tested=round(100 * mask.sum() / tested, 1),
+                    higher_in_AD=int((mask & (sig["log2FoldChange"] > 0)).sum()),
+                    higher_in_Control=int((mask & (sig["log2FoldChange"] < 0)).sum()))
+    summary = [counts(s, sig.index.isin(ids), de.index.isin(ids).sum()) for s, ids in sets.items()]
+    any_set = de.index.isin({g for ids in sets.values() for g in ids})
+    summary.append(counts("Any metabolic set", sig.index.isin(de.index[any_set]), any_set.sum()))
+    summary.append(counts("All genes", np.ones(len(sig), bool), len(de)))
+    return genes, pd.DataFrame(summary)
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     FIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -122,6 +155,12 @@ def main():
     sub_df = sub_df.rename(columns={"Term": "subpathway", "NOM p-val": "nominal_p", "FDR q-val": "fdr_q"})
     sub_df[["gene_set", "subpathway", "setSize", "Count", "GeneRatio", "ES", "NES", "nominal_p", "fdr_q",
             "Lead_genes"]].to_csv(OUT_DIR / "gsea_subpathways.csv", index=False)
+
+    # 1c. Which significant DE genes fall into each metabolic gene set (and sub-pathway)
+    sig_genes, sig_summary = significant_gene_tables(de, sets, GeneSets.load_subpathways())
+    sig_genes.to_csv(OUT_DIR / "significant_metabolic_genes.csv", index=False)
+    sig_summary.to_csv(OUT_DIR / "significant_metabolic_genes_summary.csv", index=False)
+    print(sig_summary.to_string(index=False))
 
     # Figures
     nes_lim = shared_nes_limit(sub_results)
