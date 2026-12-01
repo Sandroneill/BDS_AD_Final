@@ -64,7 +64,7 @@ def clean_metadata(pheno):
     )
     meta["braak_stage"] = meta["braak"].map(BRAAK_STAGES).astype("Int64")
     # "repeated in GSE95587: GSM2516875" -> subject was also sequenced in the earlier GSE95587 cohort
-    # (from a different tissue block). Used in Phase 2 as a within-study batch proxy.
+    # (from a different tissue block). Used in Phase 3 as a within-study batch proxy (model covariate).
     meta["in_GSE95587"] = ~meta["description"].str.endswith(": NA")
     return meta.drop(columns="description")
 

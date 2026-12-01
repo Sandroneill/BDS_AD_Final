@@ -3,6 +3,9 @@
 For each metabolic gene set (MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis): a volcano plot with that set's
 genes highlighted, and two heatmaps of that set's significant genes (VST expression, and VST expression with
 the age, sex and cohort effects removed).
+Per-sample gene-set scores by Braak stage: each set's score is the mean z-score of ALL its genes (not only the
+significant ones) on the covariate-adjusted VST, tested for a monotonic trend with Braak stage (Spearman), in all
+samples and in AD only (Braak V-VI are all AD, so the all-sample trend partly reflects the AD vs Control difference).
 Needs the outputs of DifferentialExpression.py (and GeneSets.py, via the in_<set> columns it adds).
 
 Inputs:
@@ -13,7 +16,10 @@ Outputs (results/phase5/):
     figures/01_volcano_<set>.png
     figures/02_heatmap_<set>.png
     figures/03_heatmap_<set>_covariate_adjusted.png
+    figures/04_braak_set_scores.png
     heatmap_genes.csv              genes shown in each set's heatmaps
+    braak_set_scores.csv           per-sample gene-set scores with Braak stage and diagnosis
+    braak_trend.csv                Spearman correlation of each set's score with Braak stage
 """
 from pathlib import Path
 
@@ -25,6 +31,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from scipy import stats
 
 import plot_style as ps
 from DifferentialExpression import ALPHA, LFC_THRESHOLD, zscore
@@ -38,6 +45,8 @@ FIG_DIR = OUT_DIR / "figures"
 N_LABELS = 8          # most significant genes of the set labeled on its volcano plot
 N_HEATMAP_GENES = 40  # at most this many genes per heatmap (lowest adjusted p first)
 Z_CLIP = 2.5          # color scale limit for the z-scores
+BRAAK_LABELS = {1: "I", 2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI"}
+SEED = 0
 
 
 def load_de():
@@ -106,7 +115,7 @@ def select_heatmap_genes(res, gene_set):
 def remove_covariates(vst, qc):
     """Remove the age, sex and cohort effects from the expression values (the DE model's covariates).
 
-    Only used for the covariate-adjusted heatmaps. The AD vs control difference is kept.
+    Used for the covariate-adjusted heatmaps and the Braak-stage set scores. The AD vs control difference is kept.
     """
     X = np.column_stack([
         np.ones(len(qc)),
@@ -172,6 +181,38 @@ def fig_heatmap(vst, qc, genes, gene_set, n_sig, filename, value_label):
     plt.close(fig)
 
 
+# gene-set scores by Braak stage
+def fig_braak_scores(scores, trend):
+    """One panel per gene set: score by Braak stage (box per stage, points colored by diagnosis)."""
+    stages = sorted(scores["braak_stage"].unique())
+    fig, axes = plt.subplots(1, len(GENE_SET_ORDER), figsize=(13, 4.2), sharey=True)
+    rng = np.random.default_rng(SEED)
+    for ax, gene_set in zip(axes, GENE_SET_ORDER):
+        data = [scores.loc[scores["braak_stage"] == b, gene_set] for b in stages]
+        ax.boxplot(data, positions=range(len(stages)), widths=0.6, showfliers=False,
+                   medianprops=dict(color=ps.INK, lw=1.5), boxprops=dict(color=ps.INK_MUTED),
+                   whiskerprops=dict(color=ps.INK_MUTED), capprops=dict(color=ps.INK_MUTED))
+        for g, c in ps.GROUP_COLORS.items():
+            d = scores[scores["group"] == g]
+            x = d["braak_stage"].map({b: i for i, b in enumerate(stages)})
+            ax.scatter(x + rng.uniform(-0.2, 0.2, len(d)), d[gene_set], s=8, color=c, alpha=0.6, linewidths=0)
+        ax.axhline(0, color=ps.AXIS, lw=0.8)
+        ax.set_xticks(range(len(stages)),
+                      [f"{BRAAK_LABELS[b]}\n(n={len(v)})" for b, v in zip(stages, data)])
+        ax.set_xlabel("Braak stage")
+        t = trend[trend["gene_set"] == gene_set].set_index("samples")
+        ax.set_title(f"{gene_set}\nSpearman, all samples: ρ = {t.loc['All', 'spearman_rho']:.2f} "
+                     f"(p = {t.loc['All', 'p_value']:.1g})\nAD only: ρ = {t.loc['AD only', 'spearman_rho']:.2f} "
+                     f"(p = {t.loc['AD only', 'p_value']:.1g})", fontsize=9)
+    axes[0].set_ylabel("Gene-set score\n(mean z-score, age, sex, cohort removed)")
+    handles = [Line2D([], [], marker="o", ls="", color=ps.GROUP_COLORS[g], label=g) for g in ["Control", "AD"]]
+    fig.legend(handles=handles, loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.06))
+    fig.suptitle("Metabolic gene-set scores by Braak stage", fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(FIG_DIR / "04_braak_set_scores.png", bbox_inches="tight")
+    plt.close(fig)
+
+
 def main():
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     ps.apply()
@@ -200,6 +241,24 @@ def main():
         print(f"{gene_set}: {n_sig} significant genes, {len(genes)} in heatmaps")
 
     pd.concat(shown)[["gene_set", "Symbol", "baseMean", "log2FoldChange", "padj"]].to_csv(OUT_DIR / "heatmap_genes.csv")
+
+    # per-sample score of each gene set (all its genes) vs Braak stage; samples without a Braak score are left out
+    staged = qc.dropna(subset=["braak_stage"])
+    scores = staged[["group", "braak_stage"]].astype({"braak_stage": int})
+    for gene_set in GENE_SET_ORDER:
+        expr = vst_adj.loc[vst_adj.index.isin(res.index[res[f"in_{gene_set}"]]), staged.index]
+        z = expr.sub(expr.mean(axis=1), axis=0).div(expr.std(axis=1), axis=0)
+        scores[gene_set] = z.mean(axis=0)
+    scores.to_csv(OUT_DIR / "braak_set_scores.csv", index_label="sample")
+    rows = []
+    for gene_set in GENE_SET_ORDER:
+        for label, d in [("All", scores), ("AD only", scores[scores["group"] == "AD"])]:
+            rho, p = stats.spearmanr(d["braak_stage"], d[gene_set])
+            rows.append(dict(gene_set=gene_set, samples=label, n=len(d), spearman_rho=rho, p_value=p))
+    trend = pd.DataFrame(rows)
+    trend.to_csv(OUT_DIR / "braak_trend.csv", index=False)
+    print(trend.round(4).to_string(index=False))
+    fig_braak_scores(scores, trend)
     print(f"Wrote figures to {FIG_DIR}")
 
 

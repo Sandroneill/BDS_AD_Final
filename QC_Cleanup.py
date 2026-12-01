@@ -6,9 +6,9 @@ Steps (project outline, Phase 2):
      Phase 3 on DESeq2-normalized data, before the DE model is fit.
   2. Filter low-count genes (on the samples kept here).
   3. Batch: GSE125583 is a single study, so the batch proxies are "subject also sequenced in
-     GSE95587" and sequencing depth (both recorded in sample_qc.csv). They become model covariates
-     in Phase 3, and their effect is assessed there by PCA on DESeq2-normalized (VST) data.
-     Counts are NOT corrected.
+     GSE95587" and sequencing depth (both recorded in sample_qc.csv). In Phase 3 the GSE95587 overlap
+     becomes a model covariate (sequencing depth is handled by DESeq2's size factors), and both are
+     assessed by PCA on DESeq2-normalized (VST) data. Counts are NOT corrected.
   4. Check confounders: age and sex only (team decision), compared between AD and Control.
      PMI and RIN are not available for GSE125583 and are not used.
      Note: Phase 3 may exclude a few more samples; these tests use the samples kept here.
