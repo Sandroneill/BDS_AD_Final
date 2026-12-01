@@ -9,7 +9,14 @@ Sources (downloaded once into gene_sets/raw/, then reused):
     https://personal.broadinstitute.org/scalvo/MitoCarta3.0/Human.MitoCarta3.0.xls
     https://rest.kegg.jp/link/hsa/<pathway>   (KEGG REST API, free for academic use)
 
-Output: gene_sets/metabolic_gene_sets.tsv  (columns: gene_set, GeneID, Symbol), long format.
+Sub-pathways of each set (used for the Phase 4 per-set dot plots):
+    MitoCarta3.0     its MitoPathways (sheet "C MitoPathways"; nested, e.g. "OXPHOS > Complex I")
+    KEGG sets        the KEGG modules of each pathway that have human genes (rest.kegg.jp/link/module/<map>
+                     intersected with rest.kegg.jp/link/module/hsa), e.g. "Cytochrome c oxidase"
+
+Outputs:
+    gene_sets/metabolic_gene_sets.tsv     (columns: gene_set, GeneID, Symbol), long format
+    gene_sets/metabolic_subpathways.tsv   (columns: gene_set, subpathway, GeneID), long format
 """
 import io
 import urllib.request
@@ -21,6 +28,7 @@ DATA_DIR = Path(__file__).resolve().parent
 OUT_DIR = DATA_DIR / "gene_sets"
 RAW_DIR = OUT_DIR / "raw"
 OUT_FILE = OUT_DIR / "metabolic_gene_sets.tsv"
+SUB_FILE = OUT_DIR / "metabolic_subpathways.tsv"
 ANNOT_FILE = DATA_DIR / "results" / "phase1" / "gene_annotation.tsv"
 
 MITOCARTA_URL = "https://personal.broadinstitute.org/scalvo/MitoCarta3.0/Human.MitoCarta3.0.xls"
@@ -61,6 +69,49 @@ def kegg(name, pathway):
     return pd.DataFrame({"gene_set": name, "GeneID": ids})
 
 
+def mitocarta_subpathways():
+    """MitoPathways -> GeneIDs (symbols translated with MitoCarta's own Symbol -> HumanGeneID table)."""
+    path = fetch(MITOCARTA_URL, RAW_DIR / "Human.MitoCarta3.0.xls")
+    genes = pd.read_excel(path, sheet_name="A Human MitoCarta3.0", engine="calamine")
+    genes = genes[genes["HumanGeneID"].astype(str).str.fullmatch(r"\d+(\.0)?")]
+    to_id = genes.drop_duplicates("Symbol").set_index("Symbol")["HumanGeneID"].astype(float).astype(int)
+    paths = pd.read_excel(path, sheet_name="C MitoPathways", engine="calamine").dropna(subset=["Genes"])
+    rows = [(p, to_id[g.strip()]) for p, gl in zip(paths["MitoPathway"], paths["Genes"])
+            for g in gl.split(",") if g.strip() in to_id.index]
+    return pd.DataFrame(rows, columns=["subpathway", "GeneID"]).assign(gene_set="MitoCarta3.0")
+
+
+def kegg_subpathways(name, pathway):
+    """Human KEGG modules belonging to a KEGG pathway -> GeneIDs."""
+    num = pathway.removeprefix("hsa")
+    in_map = pd.read_csv(fetch(f"https://rest.kegg.jp/link/module/map{num}", RAW_DIR / f"kegg_modules_map{num}.tsv"),
+                         sep="\t", header=None, names=["map", "module"])["module"].str.removeprefix("md:")
+    hsa = pd.read_csv(fetch("https://rest.kegg.jp/link/module/hsa", RAW_DIR / "kegg_modules_hsa.tsv"),
+                      sep="\t", header=None, names=["gene", "module"])
+    hsa["module"] = hsa["module"].str.removeprefix("md:hsa_")
+    names = pd.read_csv(fetch("https://rest.kegg.jp/list/module", RAW_DIR / "kegg_module_list.tsv"),
+                        sep="\t", header=None, names=["module", "title"]).set_index("module")["title"]
+    hsa = hsa[hsa["module"].isin(set(in_map))]
+    return pd.DataFrame({"gene_set": name,
+                         "subpathway": hsa["module"].map(lambda m: f"{names.get(m, m)} ({m})"),
+                         "GeneID": hsa["gene"].str.removeprefix("hsa:").astype(int)})
+
+
+def build_subpathways():
+    subs = pd.concat([mitocarta_subpathways()] + [kegg_subpathways(n, p) for n, p in KEGG_PATHWAYS.items()],
+                     ignore_index=True)
+    return subs[["gene_set", "subpathway", "GeneID"]].drop_duplicates()
+
+
+def load_subpathways():
+    """{set name: {sub-pathway: list of GeneIDs}}; builds the table first if needed."""
+    if not SUB_FILE.exists():
+        main()
+    df = pd.read_csv(SUB_FILE, sep="\t")
+    return {s: {sp: g["GeneID"].tolist() for sp, g in df[df["gene_set"] == s].groupby("subpathway")}
+            for s in GENE_SET_ORDER}
+
+
 def build():
     sets = pd.concat([mitocarta()] + [kegg(n, p) for n, p in KEGG_PATHWAYS.items()], ignore_index=True)
     sets = sets.drop_duplicates()
@@ -84,6 +135,10 @@ def main():
     print(sets.groupby("gene_set", sort=False).agg(genes=("GeneID", "size"),
                                                    not_in_annotation=("Symbol", lambda s: s.isna().sum())))
     print(f"Wrote {OUT_FILE}")
+    subs = build_subpathways()
+    subs.to_csv(SUB_FILE, sep="\t", index=False)
+    print(subs.groupby("gene_set", sort=False)["subpathway"].nunique().rename("subpathways").to_string())
+    print(f"Wrote {SUB_FILE}")
 
 
 if __name__ == "__main__":

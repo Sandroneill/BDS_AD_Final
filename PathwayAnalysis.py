@@ -1,26 +1,19 @@
-"""Phase 4: gene-set and pathway analysis (Role C) on GSE125583 differential expression and VST counts.
+"""Phase 4: gene-set and pathway analysis (Role C) on GSE125583 differential expression.
 
-Runs two complementary gene-set analyses across the Phase 0 metabolic libraries
-(MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis):
-  1. Ranked Gene-Set Enrichment Analysis (GSEA / prerank) ranked by the DESeq2 Wald statistic
-     (`stat`) from Phase 3 (design ~ age + sex + cohort + group).
-  2. Per-sample pathway scoring (ssGSEA-style rank enrichment on Phase 3's VST expression),
-     testing AD vs. Control differences (Mann-Whitney U) and correlation with Braak stage.
-  3. Sensitivity analysis: leave-one-study-out style comparison of per-sample pathway score shifts
-     in the `new` vs. `also_GSE95587` sub-cohorts.
+Gene-set enrichment across the Phase 0 metabolic libraries (MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis):
+  1. Preranked Gene-Set Enrichment Analysis with GSEApy (gseapy.prerank), genes ranked by the DESeq2
+     Wald statistic (`stat`) from Phase 3 (design ~ age + sex + cohort + group); N_PERM gene-set
+     permutations. Also run on each set's sub-pathways (MitoCarta MitoPathways, KEGG modules; see
+     GeneSets.py), plotted with gseapy.dotplot, one plot per gene set.
 
 Inputs:
-    results/phase3/sample_qc.csv  (final sample QC: Phase 2 library size + Phase 3 expression checks)
-    results/phase3/{de_all_genes.csv, vst_counts.tsv.gz}
+    results/phase3/de_all_genes.csv
     gene_sets/metabolic_gene_sets.tsv  (built by GeneSets.py if missing)
 
 Outputs (results/phase4/):
-    gsea_results.csv               ranked enrichment (ES, NES, p-value, BH q-value) per gene set
-    sample_pathway_scores.csv      per-sample ssGSEA-style scores for retained samples
-    pathway_group_tests.csv        AD vs Control and Braak correlation tests on per-sample scores
-    sensitivity_analysis.csv       robustness across GSE95587 sub-cohorts
-    phase4_summary.txt             plain-text summary of key numbers for reporting
-    figures/*.png                  enrichment curves, NES dot plot, and per-sample score boxplots
+    gsea_results.csv               GSEApy prerank results per gene set (ES, NES, nominal p, FDR q, leading edge)
+    gsea_subpathways.csv           GSEApy prerank results for each gene set's sub-pathways
+    figures/*.png                  one GSEA dot plot per gene set (sub-pathways)
 """
 from pathlib import Path
 
@@ -30,9 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy import stats
-from statsmodels.stats.multitest import multipletests
-
+import gseapy
 import GeneSets
 import plot_style as ps
 
@@ -43,156 +34,58 @@ FIG_DIR = OUT_DIR / "figures"
 
 N_PERM = 2000
 SEED = 0
-SET_COLORS = {
-    "MitoCarta3.0": "#1baf7a",
-    "KEGG_OXPHOS": "#6250d6",
-    "KEGG_Glycolysis": "#e87ba4",
-}
+SUB_MIN_SIZE = 3        # smallest sub-pathway tested (genes present in the ranking)
+DOTPLOT_FDR = 0.05      # sub-pathways shown in the dot plots
+DOTPLOT_TOP_TERMS = 15  # at most this many per plot (lowest FDR first)
 
 
-def run_prerank_gsea(ranked_stats: pd.Series, gene_set_ids: list[int], n_perm: int = N_PERM, seed: int = SEED):
-    """Weighted Kolmogorov-Smirnov preranked GSEA (Subramanian et al. 2005) on DESeq2 Wald statistics."""
-    s = ranked_stats.dropna().sort_values(ascending=False)
-    genes = s.index.to_numpy()
-    weights = np.abs(s.to_numpy())
-    n_total = len(genes)
-
-    in_set = np.isin(genes, gene_set_ids)
-    n_hit = int(in_set.sum())
-    n_miss = n_total - n_hit
-    if n_hit == 0 or n_miss == 0:
-        return dict(genes_in_set=n_hit, ES=np.nan, NES=np.nan, p_value=np.nan, running_es=np.zeros(n_total), hit_idx=np.array([]))
-
-    hit_w = weights * in_set
-    norm_hit = hit_w.sum()
-    step = np.where(in_set, hit_w / norm_hit, -1.0 / n_miss)
-    running_es = np.cumsum(step)
-
-    max_es = running_es.max()
-    min_es = running_es.min()
-    es = max_es if abs(max_es) >= abs(min_es) else min_es
-
-    rng = np.random.default_rng(seed)
-    perm_es = np.empty(n_perm, dtype=float)
-    for i in range(n_perm):
-        perm_hits = rng.choice(n_total, size=n_hit, replace=False)
-        perm_mask = np.zeros(n_total, dtype=bool)
-        perm_mask[perm_hits] = True
-        p_hit_w = weights * perm_mask
-        p_step = np.where(perm_mask, p_hit_w / p_hit_w.sum(), -1.0 / n_miss)
-        p_run = np.cumsum(p_step)
-        p_max, p_min = p_run.max(), p_run.min()
-        perm_es[i] = p_max if abs(p_max) >= abs(p_min) else p_min
-
-    if es >= 0:
-        pos = perm_es[perm_es >= 0]
-        nes = es / pos.mean() if len(pos) and pos.mean() > 0 else np.nan
-        pval = (np.sum(pos >= es) + 1) / (len(pos) + 1)
-    else:
-        neg = perm_es[perm_es < 0]
-        nes = -es / neg.mean() if len(neg) and neg.mean() < 0 else np.nan
-        pval = (np.sum(neg <= es) + 1) / (len(neg) + 1)
-
-    return dict(
-        genes_in_set=n_hit,
-        ES=float(es),
-        NES=float(nes),
-        p_value=float(pval),
-        running_es=running_es,
-        hit_idx=np.flatnonzero(in_set),
-    )
+def subpathway_gsea(ranked: pd.Series, subs: dict) -> pd.DataFrame:
+    """GSEApy preranked GSEA of one gene set's sub-pathways. Returns res2d plus Count and GeneRatio."""
+    pre = gseapy.prerank(rnk=ranked, gene_sets={k: [str(g) for g in v] for k, v in subs.items()},
+                         min_size=SUB_MIN_SIZE, max_size=5000, permutation_num=N_PERM, seed=SEED, threads=4,
+                         no_plot=True, outdir=None, verbose=False)
+    d = pre.res2d.copy()
+    d["Count"] = d["Tag %"].str.split("/").str[0].astype(int)            # leading-edge genes
+    d["setSize"] = d["Tag %"].str.split("/").str[1].astype(int)
+    d["GeneRatio"] = d["Count"] / d["setSize"]
+    return d
 
 
-def compute_ssgsea_scores(vst: pd.DataFrame, sets: dict[str, list[int]], alpha: float = 0.25) -> pd.DataFrame:
-    """Per-sample ssGSEA rank-weighted enrichment scores (Barbie et al. 2009) from VST expression."""
-    ranks = vst.rank(axis=0, ascending=True, method="average")
-    n_genes = len(vst)
-    scores = {}
-    for set_name, ids in sets.items():
-        in_set = vst.index.isin(ids)
-        if in_set.sum() == 0:
-            scores[set_name] = np.nan
-            continue
-        w = np.power(ranks.values, alpha)
-        order = np.argsort(-ranks.values, axis=0)
-        in_sorted = in_set[order]
-        w_sorted = np.take_along_axis(w, order, axis=0)
-        hit_contrib = np.where(in_sorted, w_sorted, 0.0)
-        hit_cdf = np.cumsum(hit_contrib, axis=0) / np.sum(hit_contrib, axis=0, keepdims=True)
-        miss_cdf = np.cumsum(~in_sorted, axis=0) / (~in_set).sum()
-        es = np.sum(hit_cdf - miss_cdf, axis=0) / n_genes
-        scores[set_name] = es
-    return pd.DataFrame(scores, index=vst.columns)
+def shared_nes_limit(sub_results: dict) -> float:
+    """Symmetric x-limit shared by all sub-pathway dot plots: largest |NES| among the plotted (significant)
+    sub-pathways, plus 15% padding, rounded up to the next 0.5."""
+    nes = pd.concat([d.loc[d["FDR q-val"].astype(float) < DOTPLOT_FDR, "NES"].astype(float).abs()
+                     for d in sub_results.values()])
+    return float(np.ceil(nes.max() * 1.15 * 2) / 2)
 
 
-def fig_gsea_running(curves: dict, gsea_df: pd.DataFrame):
-    set_names = list(SET_COLORS.keys())
-    fig, axes = plt.subplots(1, len(set_names), figsize=(4.2 * len(set_names), 3.3), sharey=True)
-    for c, (ax, s) in enumerate(zip(axes, set_names)):
-        info = curves[s]
-        row = gsea_df.set_index("gene_set").loc[s]
-        run_es = info["running_es"]
-        ax.plot(np.arange(len(run_es)), run_es, color=SET_COLORS[s], lw=1.8)
-        ax.axhline(0, color=ps.AXIS, lw=0.8)
-        for h in info["hit_idx"]:
-            ax.axvline(h, ymin=0.0, ymax=0.08, color=ps.INK, alpha=0.25, lw=0.4)
-        ax.set_title(f"{s}\nNES={row['NES']:.2f}, q={row['q_value_BH']:.2g}", fontsize=8.5)
-        if c == 0:
-            ax.set_ylabel("Running Enrichment Score")
-        ax.set_xlabel("Gene rank (DESeq2 Wald stat)")
-    fig.suptitle("Preranked GSEA running enrichment across metabolic gene sets", fontweight="bold")
-    fig.tight_layout()
-    fig.savefig(FIG_DIR / "01_gsea_enrichment_curves.png")
-    plt.close(fig)
-
-
-def fig_nes_dotplot(gsea_df: pd.DataFrame):
-    fig, ax = plt.subplots(figsize=(6.5, 3.8))
-    y_map = {s: i for i, s in enumerate(SET_COLORS.keys())}
-    sizes = np.clip(-np.log10(gsea_df["q_value_BH"].clip(lower=1e-6)) * 45, 35, 220)
-    ax.scatter(
-        gsea_df["NES"],
-        [y_map[s] for s in gsea_df["gene_set"]],
-        s=sizes,
-        c=[SET_COLORS[s] for s in gsea_df["gene_set"]],
-        edgecolors=ps.INK,
-        linewidths=0.8,
-    )
+def fig_subpathway_dotplot(d: pd.DataFrame, gene_set: str, fname: str, xlim: float):
+    """GSEApy dot plot of one gene set's sub-pathways: x = NES (< 0 higher in Control, > 0 higher in AD),
+    dot size = GeneRatio (share of the sub-pathway in the leading edge), color = -log10 FDR.
+    Shows sub-pathways with FDR < DOTPLOT_FDR, at most DOTPLOT_TOP_TERMS. FDR = 0 (no permutation beat the
+    observed score) is shown at the permutation floor 1/N_PERM."""
+    d = d.copy()
+    floor = 1 / N_PERM
+    d["FDR q-val"] = d["FDR q-val"].astype(float).clip(lower=floor)
+    n_sig = int((d["FDR q-val"] < DOTPLOT_FDR).sum())
+    if n_sig == 0:
+        print(f"{gene_set}: no sub-pathway with FDR < {DOTPLOT_FDR}; dot plot skipped")
+        return
+    n_show = min(n_sig, DOTPLOT_TOP_TERMS)
+    ax = gseapy.dotplot(d, column="FDR q-val", title="", cutoff=DOTPLOT_FDR, top_term=DOTPLOT_TOP_TERMS, size=4,
+                        figsize=(8, 0.75 * n_show + 3), cmap=ps.SEQUENTIAL_CMAP, wrap_width=55)
+    ax.margins(y=0.6 / n_show + 0.05)  # keep the largest dots inside the axes
     ax.axvline(0, color=ps.INK_MUTED, ls="--", lw=1)
-    ax.set_yticks(list(y_map.values()), list(y_map.keys()))
-    ax.set_xlabel("Normalized Enrichment Score (NES; AD vs Control)")
-    ax.set_title("Pathway NES (marker size = −log10 q)")
-    fig.tight_layout()
-    fig.savefig(FIG_DIR / "02_pathway_nes_dotplot.png")
-    plt.close(fig)
-
-
-def fig_sample_score_boxplots(df: pd.DataFrame, group_tests: pd.DataFrame):
-    set_names = list(SET_COLORS.keys())
-    fig, axes = plt.subplots(1, len(set_names), figsize=(4.0 * len(set_names), 3.6))
-    rng = np.random.default_rng(SEED)
-    for ax, s in zip(axes, set_names):
-        data = [df.loc[df["group"] == g, s].dropna() for g in ["Control", "AD"]]
-        ax.boxplot(
-            data,
-            positions=[0, 1],
-            widths=0.5,
-            showfliers=False,
-            medianprops=dict(color=ps.INK, lw=1.5),
-            boxprops=dict(color=ps.INK_MUTED),
-            whiskerprops=dict(color=ps.INK_MUTED),
-            capprops=dict(color=ps.INK_MUTED),
-        )
-        for i, (g, d) in enumerate(zip(["Control", "AD"], data)):
-            ax.scatter(i + rng.uniform(-0.15, 0.15, len(d)), d, s=9, color=ps.GROUP_COLORS[g], alpha=0.65, linewidths=0)
-        q = group_tests.set_index("gene_set").loc[s, "q_value_BH"]
-        ax.set_xticks([0, 1], ["Control", "AD"])
-        ax.set_title(f"{s}\nAD vs Control q = {q:.2g}")
-    axes[0].set_ylabel("Per-sample ssGSEA enrichment score")
-    fig.suptitle("Per-sample metabolic pathway scores by diagnosis (VST expression)", fontweight="bold")
-    fig.tight_layout()
-    fig.savefig(FIG_DIR / "03_pathway_scores_by_group.png")
-    plt.close(fig)
+    ax.set_xlim(-xlim, xlim)  # same symmetric scale in every gene set's plot, centered on 0
+    row_size = ax.get_yticklabels()[0].get_fontsize()
+    ax.yaxis.set_tick_params(labelsize=row_size - 4)  # sub-pathway row labels 4 pt smaller than GSEApy's default
+    top = f" (Top {n_show})" if n_sig > n_show else ""  # only some of the significant sub-pathways are shown
+    ax.set_title(f"{gene_set} sub-pathways{top}: GSEA, AD vs Control (FDR < {DOTPLOT_FDR})", fontsize=11)
+    # explanatory line under the x-axis label (offset in points, so it sits below the label at any figure size)
+    ax.annotate("NES < 0 = higher in Control, NES > 0 = higher in AD", xy=(0.5, 0), xycoords="axes fraction", xytext=(0, -62),
+                textcoords="offset points", ha="center", va="top", fontsize=10, color=ps.INK_SECONDARY)
+    ax.figure.savefig(FIG_DIR / fname, bbox_inches="tight")
+    plt.close(ax.figure)
 
 
 def main():
@@ -201,98 +94,39 @@ def main():
     ps.apply()
 
     sets = GeneSets.load()
-    qc = pd.read_csv(P3_DIR / "sample_qc.csv", index_col="sample")
-    qc = qc[~qc["excluded"]].copy()
 
-    # 1. Ranked GSEA on DESeq2 Wald statistics (`stat`)
-    gsea_rows = []
-    curves = {}
+    # 1. Preranked GSEA (GSEApy) on DESeq2 Wald statistics (`stat`)
     de = pd.read_csv(P3_DIR / "de_all_genes.csv", index_col="GeneID")
     ranked = de["stat"].dropna()
-    for set_name, ids in sets.items():
-        res = run_prerank_gsea(ranked, ids, n_perm=N_PERM, seed=SEED)
-        curves[set_name] = res
-        gsea_rows.append({
-            "gene_set": set_name,
-            "genes_in_set": res["genes_in_set"],
-            "ES": round(res["ES"], 4),
-            "NES": round(res["NES"], 4),
-            "p_value": res["p_value"],
-        })
-
-    gsea_df = pd.DataFrame(gsea_rows)
-    gsea_df["q_value_BH"] = multipletests(gsea_df["p_value"], method="fdr_bh")[1]
+    ranked.index = ranked.index.astype(str)
+    pre = gseapy.prerank(rnk=ranked, gene_sets={k: [str(g) for g in v] for k, v in sets.items()},
+                         min_size=5, max_size=5000, permutation_num=N_PERM, seed=SEED, threads=4,
+                         no_plot=True, outdir=None, verbose=False)
+    r = pre.res2d
+    gsea_df = pd.DataFrame({
+        "gene_set": r["Term"],
+        "genes_in_set": r["Tag %"].str.split("/").str[1].astype(int),
+        "leading_edge_genes": r["Tag %"].str.split("/").str[0].astype(int),
+        "ES": r["ES"].astype(float).round(4),
+        "NES": r["NES"].astype(float).round(4),
+        "nominal_p": r["NOM p-val"].astype(float),   # 0 means p < 1/N_PERM
+        "fdr_q": r["FDR q-val"].astype(float),
+    })
     gsea_df.to_csv(OUT_DIR / "gsea_results.csv", index=False)
 
-    # 2. Per-sample ssGSEA scores from Phase 3 VST counts
-    vst = pd.read_csv(P3_DIR / "vst_counts.tsv.gz", sep="\t", index_col="GeneID")
-    common = qc.index.intersection(vst.columns)
-    qc = qc.loc[common]
-    vst = vst[common]
-
-    scores = compute_ssgsea_scores(vst, sets)
-    sample_df = qc[["group", "age", "sex", "braak", "braak_stage", "in_GSE95587"]].join(scores)
-    sample_df.to_csv(OUT_DIR / "sample_pathway_scores.csv", index_label="sample")
-
-    group_rows = []
-    for s in sets:
-        ctl = sample_df.loc[sample_df["group"] == "Control", s].dropna()
-        ad = sample_df.loc[sample_df["group"] == "AD", s].dropna()
-        pval = stats.mannwhitneyu(ad, ctl).pvalue
-        braak_ok = sample_df[["braak_stage", s]].dropna()
-        rho_braak, p_braak = stats.spearmanr(braak_ok["braak_stage"], braak_ok[s])
-        group_rows.append({
-            "gene_set": s,
-            "control_median": round(float(ctl.median()), 4),
-            "ad_median": round(float(ad.median()), 4),
-            "diff_median_AD_minus_Control": round(float(ad.median() - ctl.median()), 4),
-            "p_value": float(pval),
-            "spearman_braak_rho": round(float(rho_braak), 4),
-            "spearman_braak_p": float(p_braak),
-        })
-    group_df = pd.DataFrame(group_rows)
-    group_df["q_value_BH"] = multipletests(group_df["p_value"], method="fdr_bh")[1]
-    group_df.to_csv(OUT_DIR / "pathway_group_tests.csv", index=False)
-
-    # 3. Sensitivity analysis: sub-cohort stability (new in GSE125583 vs also in GSE95587)
-    sens_rows = []
-    for cohort_flag, label in [(False, "new_in_GSE125583"), (True, "also_in_GSE95587")]:
-        sub = sample_df[sample_df["in_GSE95587"] == cohort_flag]
-        for s in sets:
-            ctl = sub.loc[sub["group"] == "Control", s].dropna()
-            ad = sub.loc[sub["group"] == "AD", s].dropna()
-            pval = stats.mannwhitneyu(ad, ctl).pvalue
-            sens_rows.append({
-                "subcohort": label,
-                "n_control": len(ctl),
-                "n_AD": len(ad),
-                "gene_set": s,
-                "diff_median_AD_minus_Control": round(float(ad.median() - ctl.median()), 4),
-                "p_value": float(pval),
-            })
-    sens_df = pd.DataFrame(sens_rows)
-    sens_df["q_value_BH"] = multipletests(sens_df["p_value"], method="fdr_bh")[1]
-    sens_df.to_csv(OUT_DIR / "sensitivity_analysis.csv", index=False)
+    # 1b. GSEA of each gene set's sub-pathways (MitoCarta MitoPathways, KEGG modules)
+    sub_results = {}
+    for set_name, subs in GeneSets.load_subpathways().items():
+        sub_results[set_name] = subpathway_gsea(ranked, subs)
+    sub_df = pd.concat([d.assign(gene_set=k) for k, d in sub_results.items()], ignore_index=True)
+    sub_df = sub_df.rename(columns={"Term": "subpathway", "NOM p-val": "nominal_p", "FDR q-val": "fdr_q"})
+    sub_df[["gene_set", "subpathway", "setSize", "Count", "GeneRatio", "ES", "NES", "nominal_p", "fdr_q",
+            "Lead_genes"]].to_csv(OUT_DIR / "gsea_subpathways.csv", index=False)
 
     # Figures
-    fig_gsea_running(curves, gsea_df)
-    fig_nes_dotplot(gsea_df)
-    fig_sample_score_boxplots(sample_df, group_df)
-
-    lines = [
-        "Phase 4: Gene-Set & Pathway Analysis Summary (Role C)",
-        "",
-        "1. Preranked GSEA (DESeq2 Wald statistic):",
-        gsea_df.to_string(index=False),
-        "",
-        "2. Per-Sample ssGSEA Scores (AD vs Control, Braak):",
-        group_df.to_string(index=False),
-        "",
-        "3. Sub-Cohort Sensitivity Analysis (GSE95587 Overlap):",
-        sens_df.to_string(index=False),
-    ]
-    (OUT_DIR / "phase4_summary.txt").write_text("\n".join(lines) + "\n")
-    print("\n".join(lines))
+    nes_lim = shared_nes_limit(sub_results)
+    for n, (set_name, d) in enumerate(sub_results.items(), start=1):
+        fig_subpathway_dotplot(d, set_name, f"{n:02d}_gsea_dotplot_{set_name}.png", nes_lim)
     print(f"\nWrote outputs to {OUT_DIR}")
 
 
