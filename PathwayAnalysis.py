@@ -1,14 +1,14 @@
-"""Phase 4: gene-set and pathway analysis (Role C) on GSE125583 differential expression.
+"""Phase 4: gene-set and pathway analysis on GSE125583 differential expression.
 
 Gene-set enrichment across the Phase 0 metabolic libraries (MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis):
-  1. Preranked Gene-Set Enrichment Analysis with GSEApy (gseapy.prerank), genes ranked by the DESeq2
-     Wald statistic (`stat`) from Phase 3 (design ~ age + sex + cohort + group); N_PERM gene-set
-     permutations. Also run on each set's sub-pathways (MitoCarta MitoPathways, KEGG modules; see
-     GeneSets.py), plotted with gseapy.dotplot, one plot per gene set.
+preranked Gene-Set Enrichment Analysis with GSEApy (gseapy.prerank), genes ranked by the DESeq2
+Wald statistic (`stat`) from Phase 3 (design ~ age + sex + cohort + group); N_PERM gene-set
+permutations. Also run on each set's sub-pathways (MitoCarta MitoPathways, KEGG modules; see
+GeneSets.py), plotted with gseapy.dotplot, one plot per gene set.
 
 Inputs:
     results/phase3/de_all_genes.csv
-    gene_sets/metabolic_gene_sets.tsv  (built by GeneSets.py if missing)
+    gene_sets/metabolic_gene_sets.tsv, gene_sets/metabolic_subpathways.tsv  (built by GeneSets.py if missing)
 
 Outputs (results/phase4/):
     gsea_results.csv               GSEApy prerank results per gene set (ES, NES, nominal p, FDR q, leading edge)
@@ -127,6 +127,7 @@ def main():
     ps.apply()
 
     sets = GeneSets.load()
+    subpathways = GeneSets.load_subpathways()
 
     # 1. Preranked GSEA (GSEApy) on DESeq2 Wald statistics (`stat`)
     de = pd.read_csv(P3_DIR / "de_all_genes.csv", index_col="GeneID")
@@ -149,7 +150,7 @@ def main():
 
     # 1b. GSEA of each gene set's sub-pathways (MitoCarta MitoPathways, KEGG modules)
     sub_results = {}
-    for set_name, subs in GeneSets.load_subpathways().items():
+    for set_name, subs in subpathways.items():
         sub_results[set_name] = subpathway_gsea(ranked, subs)
     sub_df = pd.concat([d.assign(gene_set=k) for k, d in sub_results.items()], ignore_index=True)
     sub_df = sub_df.rename(columns={"Term": "subpathway", "NOM p-val": "nominal_p", "FDR q-val": "fdr_q"})
@@ -157,7 +158,7 @@ def main():
             "Lead_genes"]].to_csv(OUT_DIR / "gsea_subpathways.csv", index=False)
 
     # 1c. Which significant DE genes fall into each metabolic gene set (and sub-pathway)
-    sig_genes, sig_summary = significant_gene_tables(de, sets, GeneSets.load_subpathways())
+    sig_genes, sig_summary = significant_gene_tables(de, sets, subpathways)
     sig_genes.to_csv(OUT_DIR / "significant_metabolic_genes.csv", index=False)
     sig_summary.to_csv(OUT_DIR / "significant_metabolic_genes_summary.csv", index=False)
     print(sig_summary.to_string(index=False))

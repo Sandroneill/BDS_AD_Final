@@ -1,4 +1,4 @@
-"""Shared figure style for every phase, so all figures use the same colors and sizes (outline Phase 5, item 20)."""
+"""Shared figure style for every phase, so all figures use the same colors and sizes."""
 import matplotlib as mpl
 
 # Identity colors: each entity keeps its color in every figure.
@@ -6,6 +6,7 @@ GROUP_COLORS = {"Control": "#2a78d6", "AD": "#eb6834"}   # blue, orange
 SEX_COLORS = {"F": "#1baf7a", "M": "#6250d6"}            # aqua, violet
 COHORT_COLORS = {False: "#898781", True: "#008300"}      # new subject (gray), also in GSE95587 (green)
 COHORT_LABELS = {False: "New in GSE125583", True: "Also in GSE95587"}
+SET_COLORS = {"MitoCarta3.0": "#1baf7a", "KEGG_OXPHOS": "#6250d6", "KEGG_Glycolysis": "#e87ba4"}
 
 # Magnitude: one hue, light -> dark.
 SEQUENTIAL_CMAP = mpl.colors.LinearSegmentedColormap.from_list(

@@ -32,7 +32,7 @@ Outputs (results/phase3/):
     exclusions.csv                   samples excluded in Phase 3 and why
     de_all_genes.csv                 full transcriptome results
     de_metabolic_genes.csv           genes in any metabolic gene set
-    vst_counts.tsv.gz                variance-stabilized expression (model design), for Phase 4 per-sample scoring
+    vst_counts.tsv.gz                variance-stabilized expression (model design), for the Part C PCA and Phase 5 heatmaps
     pca_scores.csv                   PC scores per sample (VST, kept PCs)
     pc_covariate_r2.csv              R^2 of each covariate on each kept PC
     de_summary.csv, de_summary.txt
@@ -78,7 +78,6 @@ N_CPUS = 8
 DESIGN = "~ age_z + sex + cohort + group"
 CONTRAST = ["group", "AD", "Control"]
 SHRINK_COEFF = "group[T.AD]"
-SET_COLORS = {"MitoCarta3.0": "#1baf7a", "KEGG_OXPHOS": "#6250d6", "KEGG_Glycolysis": "#e87ba4"}
 # Covariates checked against the PCs: diagnosis, confounders (age, sex), batch proxies
 PCA_COVARIATES = ["group", "age", "sex", "in_GSE95587", "log10_lib_size"]
 N_VOLCANO_LABELS = 5   # most significant up- and down-regulated genes labeled on the volcano plot
@@ -448,7 +447,7 @@ def main():
     fig_ma(res)
     fig_volcano(res)
 
-    # Variance-stabilized expression for Phase 4 per-sample gene-set scoring (GSVA/ssGSEA)
+    # Variance-stabilized expression (model design) for the Part C PCA and the Phase 5 heatmaps
     dds.vst(use_design=True)
     vst = pd.DataFrame(dds.layers["vst_counts"].T, index=dds.var_names.astype(int), columns=dds.obs_names)
     vst.index.name = "GeneID"

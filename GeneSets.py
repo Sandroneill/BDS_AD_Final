@@ -18,7 +18,6 @@ Outputs:
     gene_sets/metabolic_gene_sets.tsv     (columns: gene_set, GeneID, Symbol), long format
     gene_sets/metabolic_subpathways.tsv   (columns: gene_set, subpathway, GeneID), long format
 """
-import io
 import urllib.request
 from pathlib import Path
 

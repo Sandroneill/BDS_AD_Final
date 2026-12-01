@@ -22,7 +22,7 @@ ANNOT_FILE = DATA_DIR / "Human.GRCh38.p13.annot.tsv"
 OUT_DIR = DATA_DIR / "results" / "phase1"
 
 BRAAK_STAGES = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
-# RefSeq accessions of the sex chromosomes in GRCh38
+# RefSeq accessions of the sex chromosomes and the mitochondrial genome in GRCh38
 CHROM_NAMES = {"NC_000023.11": "X", "NC_000024.10": "Y", "NC_012920.1": "MT"}
 
 

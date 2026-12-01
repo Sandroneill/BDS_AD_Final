@@ -42,7 +42,6 @@ FIG_DIR = OUT_DIR / "figures"
 
 # ---- Parameters (change here; every threshold used below is defined in this block) ----
 MIN_CPM = 1.0            # a gene is "expressed" in a sample at >= 1 count per million
-# A gene is kept if expressed in at least as many samples as the smaller group (Controls), edgeR-style.
 LIBSIZE_MAD_CUTOFF = 3   # exclude LOW library size: robust z of log10 reads below -this (deep libraries are not a defect)
 SEED = 0
 
@@ -181,6 +180,7 @@ def main():
     kept = qc.index[~qc["excluded"]]
     qk = qc.loc[kept].copy()
     counts_k, lib_k = counts[kept], lib_size[kept]
+    # a gene is kept if expressed in at least as many samples as the smaller group (Controls), edgeR-style
     min_samples = int(qk["group"].value_counts().min())
     keep = expressed_gene_mask(counts_k, lib_k, min_samples)
     counts_filtered = counts_k[keep]

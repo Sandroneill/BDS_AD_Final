@@ -1,4 +1,4 @@
-"""Phase 5: figures for the report (role D).
+"""Phase 5: figures for the report.
 
 For each metabolic gene set (MitoCarta3.0, KEGG_OXPHOS, KEGG_Glycolysis): a volcano plot with that set's
 genes highlighted, and two heatmaps of that set's significant genes (VST expression, and VST expression with
@@ -27,14 +27,14 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
 import plot_style as ps
-from DifferentialExpression import ALPHA, LFC_THRESHOLD, SET_COLORS
+from DifferentialExpression import ALPHA, LFC_THRESHOLD, zscore
+from GeneSets import GENE_SET_ORDER
 
 DATA_DIR = Path(__file__).resolve().parent
 P3_DIR = DATA_DIR / "results" / "phase3"
 OUT_DIR = DATA_DIR / "results" / "phase5"
 FIG_DIR = OUT_DIR / "figures"
 
-GENE_SETS = ["MitoCarta3.0", "KEGG_OXPHOS", "KEGG_Glycolysis"]
 N_LABELS = 8          # most significant genes of the set labeled on its volcano plot
 N_HEATMAP_GENES = 40  # at most this many genes per heatmap (lowest adjusted p first)
 Z_CLIP = 2.5          # color scale limit for the z-scores
@@ -53,7 +53,7 @@ def fig_volcano(res, gene_set, xlim):
     ymax = y.max()
     in_set = res[f"in_{gene_set}"]
     ax.scatter(x[~in_set], y[~in_set], s=2, color=ps.INK_MUTED, alpha=0.25, linewidths=0, rasterized=True)
-    ax.scatter(x[in_set], y[in_set], s=7, color=SET_COLORS[gene_set], alpha=0.85, linewidths=0)
+    ax.scatter(x[in_set], y[in_set], s=7, color=ps.SET_COLORS[gene_set], alpha=0.85, linewidths=0)
     ax.axhline(-np.log10(ALPHA), color=ps.INK_SECONDARY, ls="--", lw=0.8)
     for t in (-LFC_THRESHOLD, LFC_THRESHOLD):
         ax.axvline(t, color=ps.INK_SECONDARY, ls="--", lw=0.8)
@@ -82,7 +82,7 @@ def fig_volcano(res, gene_set, xlim):
     ax.set_ylim(0, ymax * 1.08)
     ax.set_ylabel("Significance (−log10 adjusted p-value)")
 
-    handles = [Line2D([], [], marker="o", ls="", color=SET_COLORS[gene_set], label=f"{gene_set} genes"),
+    handles = [Line2D([], [], marker="o", ls="", color=ps.SET_COLORS[gene_set], label=f"{gene_set} genes"),
                Line2D([], [], marker="o", ls="", ms=8, markerfacecolor="none", markeredgecolor=ps.HIGHLIGHT,
                       label=f"Significant {gene_set} genes"),
                Line2D([], [], marker="o", ls="", color=ps.INK_MUTED, alpha=0.5, label="Other genes"),
@@ -108,11 +108,10 @@ def remove_covariates(vst, qc):
 
     Only used for the covariate-adjusted heatmaps. The AD vs control difference is kept.
     """
-    z = lambda x: (x - x.mean()) / x.std()
     X = np.column_stack([
         np.ones(len(qc)),
         (qc["group"] == "AD").astype(float),
-        z(qc["age"]),
+        zscore(qc["age"]),
         (qc["sex"] == "M").astype(float),
         qc["in_GSE95587"].astype(float),
     ])
@@ -187,7 +186,7 @@ def main():
     xlim = float(np.ceil(res["log2FoldChange"].abs().max() * 1.05 * 2) / 2)
 
     shown = []
-    for gene_set in GENE_SETS:
+    for gene_set in GENE_SET_ORDER:
         fig_volcano(res, gene_set, xlim)
         n_sig = int((res[f"in_{gene_set}"] & res["significant"]).sum())
         genes = select_heatmap_genes(res, gene_set)
